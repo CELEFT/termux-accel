@@ -1750,7 +1750,7 @@ static int ps_load_file(const char *path, uint8_t *out, size_t cap,
     const uint8_t *sps = NULL, *pps = NULL;
     size_t sps_n = 0, pps_n = 0;
     unsigned sps_id = 0, have_sps_id = 0;
-    unsigned pps_ref = 0, have_pps = 0;
+    unsigned pps_ref = 0, pps_id = 0, have_pps = 0;
 
     struct ps_walk w = { raw, rn, 0 };
     const uint8_t *nal = NULL; size_t len = 0;
@@ -1759,22 +1759,35 @@ static int ps_load_file(const char *path, uint8_t *out, size_t cap,
         if (t == 7) {
             unsigned id = 0;
             if (ps_sps_id(nal, len, &id) < 0) { *why = "ps_sps_parse_failed"; return -1; }
-            if (have_sps_id) {
-                if (id != sps_id) { *why = "ps_conflicting_sps"; return -1; }
-                continue;                        /* identical duplicate */
+            if (sps) {
+                /* Duplicate means the same NAL bytes, not the same id: two
+                 * definitions that share an id but differ are a conflict, and
+                 * comparing ids alone would silently pick whichever came
+                 * first. */
+                if (len == sps_n && !memcmp(nal, sps, len))
+                    continue;
+                *why = (id == sps_id) ? "ps_conflicting_sps"
+                                      : "ps_multiple_sps_unsupported";
+                return -1;
             }
             sps = nal; sps_n = len; sps_id = id; have_sps_id = 1;
         } else if (t == 8) {
             unsigned pi = 0, si = 0;
             if (ps_pps_ids(nal, len, &pi, &si) < 0) { *why = "ps_pps_parse_failed"; return -1; }
-            if (have_pps) {
-                if (si != pps_ref || pi != 0) { *why = "ps_conflicting_pps"; return -1; }
-                continue;
+            if (pps) {
+                if (len == pps_n && !memcmp(nal, pps, len))
+                    continue;                /* exact duplicate */
+                *why = (pi == pps_id) ? "ps_conflicting_pps"
+                                      : "ps_multiple_pps_unsupported";
+                return -1;
             }
-            pps = nal; pps_n = len; pps_ref = si; have_pps = 1;
+            /* No assumption that the first PPS has id 0: any id is accepted,
+             * and only a second, different one is refused. */
+            pps = nal; pps_n = len; pps_ref = si; pps_id = pi; have_pps = 1;
         }
     }
 
+    (void)have_sps_id; (void)have_pps;   /* presence is tracked by the pointers */
     if (!sps) { *why = "ps_missing_sps"; return -1; }
     if (!pps) { *why = "ps_missing_pps"; return -1; }
     if (pps_ref != sps_id) { *why = "ps_sps_id_mismatch"; return -1; }
