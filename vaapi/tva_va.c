@@ -1743,9 +1743,49 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
             c->pic.pic_fields.bits.weighted_pred_flag,
             c->pic.pic_fields.bits.weighted_bipred_idc,
             c->pic.pic_fields.bits.deblocking_filter_control_present_flag);
-        size_t n = n_file ? n_file : tva_h264_build_sps_pps(&c->pic,
-                                          c->have_slice ? c->slice.num_ref_idx_l0_active_minus1 : 0,
-                                          c->have_slice ? c->slice.num_ref_idx_l1_active_minus1 : 0,
+        /* PPS defaults for the reference lists.
+         *
+         * ffmpeg reports VASliceParameterBufferH264.num_ref_idx_l0_active_minus1
+         * as 0 on a stream whose PPS declares 2, and VA-API carries no
+         * num_ref_idx_active_override_flag, so a zero here cannot be told
+         * apart from "not supplied".  Writing that zero into the synthesised
+         * PPS tells the decoder the picture has one reference frame when the P
+         * slices were encoded against two, and decoding stops after three
+         * pictures - measured, with everything else byte-identical:
+         *   l0 default 0 -> 3 frames,  l0 default 2 -> 90/90.
+         *
+         * So: use a non-zero reported value; otherwise refuse rather than
+         * fabricate.  An explicit TVA_VA_PS_L0 overrides for controlled use
+         * (and for streams whose real default genuinely is zero). */
+        int l0 = c->have_slice ? (int)c->slice.num_ref_idx_l0_active_minus1 : -1;
+        int l1 = c->have_slice ? (int)c->slice.num_ref_idx_l1_active_minus1 : -1;
+        const char *ovr = getenv("TVA_VA_PS_L0");
+        if (ovr) {
+            l0 = atoi(ovr);
+            if (l0 < 0 || l0 > 31) {
+                DBG("H264_PPS_REBUILD_REFUSED: reason=bad_override value=%d", l0);
+                c->failed = 1;
+                c->have_target = 0;
+                return VA_STATUS_ERROR_OPERATION_FAILED;
+            }
+            DBG("H264_PPS_L0: override=%d (reported %d)", l0,
+                c->have_slice ? (int)c->slice.num_ref_idx_l0_active_minus1 : -1);
+        } else if (l0 == 0) {
+            DBG("H264_PPS_REBUILD_REFUSED: reason=l0_default_unavailable "
+                "reported=0 pps_id=0 source=vaapi_slice "
+                "hint=set TVA_VA_PS_L0 to the stream's real PPS default");
+            c->failed = 1;
+            c->have_target = 0;
+            return VA_STATUS_ERROR_OPERATION_FAILED;
+        } else if (l0 < 0) {
+            DBG("H264_PPS_REBUILD_REFUSED: reason=no_slice_params");
+            c->failed = 1;
+            c->have_target = 0;
+            return VA_STATUS_ERROR_OPERATION_FAILED;
+        }
+        if (l1 < 0) l1 = 0;
+
+        size_t n = n_file ? n_file : tva_h264_build_sps_pps(&c->pic, l0, l1,
                                           c->profile, ps, sizeof(ps));
         if (n > 0) {
             /* EXPERIMENT (H1): submit the parameter sets in the SAME uplink
