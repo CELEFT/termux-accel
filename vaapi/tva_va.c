@@ -1640,9 +1640,14 @@ static VAStatus tva_RenderPicture(VADriverContextP ctx, VAContextID id,
  * out-voted by whichever came first.  Everything here is bounds-checked. */
 struct ps_walk { const uint8_t *b; size_t n, pos; };
 
-static int ps_next(struct ps_walk *w, const uint8_t **nal, size_t *len)
+/* *open_end is set when the NAL ran to the end of the buffer WITHOUT a
+ * terminating start code, so we cannot tell whether the NAL itself ended
+ * there or the read window did.  The caller must not accept such a NAL unless
+ * the window is the whole file. */
+static int ps_next(struct ps_walk *w, const uint8_t **nal, size_t *len, int *open_end)
 {
     size_t i = w->pos;
+    *open_end = 0;
     while (i + 3 <= w->n) {
         size_t sc = 0;
         if (w->b[i] == 0 && w->b[i+1] == 0 && w->b[i+2] == 1) sc = 3;
@@ -1659,7 +1664,7 @@ static int ps_next(struct ps_walk *w, const uint8_t **nal, size_t *len)
                 break;
             e++;
         }
-        if (e + 3 > w->n) e = w->n;
+        if (e + 3 > w->n) { e = w->n; *open_end = 1; }
         *nal = w->b + h; *len = e - h; w->pos = e;
         return *len > 0;
     }
@@ -1740,9 +1745,17 @@ static int ps_load_file(const char *path, uint8_t *out, size_t cap,
     if (!f) return -1;
 
     static uint8_t raw[1 << 20];
+    long fsize = -1;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        fsize = ftell(f);
+        if (fsize < 0 || fseek(f, 0, SEEK_SET) != 0) fsize = -1;
+    }
     size_t rn = fread(raw, 1, sizeof raw, f);
     int short_read = ferror(f);
     fclose(f);
+    /* Does the window cover the whole file?  Only then is "a NAL that runs to
+     * the end of the buffer" also "a NAL that runs to the end of the file". */
+    int whole_file = (fsize >= 0 && (size_t)fsize <= rn);
     if (short_read) { *why = "ps_file_read_failed"; return -1; }
     if (rn == 0) { *why = "ps_empty"; return -1; }
 
@@ -1753,8 +1766,17 @@ static int ps_load_file(const char *path, uint8_t *out, size_t cap,
 
     struct ps_walk w = { raw, rn, 0 };
     const uint8_t *nal = NULL; size_t len = 0;
-    while (ps_next(&w, &nal, &len)) {
+    int open_end = 0, truncated_tail = 0;
+    while (ps_next(&w, &nal, &len, &open_end)) {
         unsigned t = nal[0] & 0x1f;
+        if (open_end && !whole_file) {
+            /* The window cut this NAL, so nothing beyond it is trustworthy.
+             * Stop scanning, but do NOT fail yet: the parameter sets may
+             * already have been found in front of the cut.  Whether that
+             * counts as success is decided after the loop. */
+            truncated_tail = 1;
+            break;
+        }
         if (t == 7) {
             unsigned id = 0;
             if (ps_sps_id(nal, len, &id) < 0) { *why = "ps_sps_parse_failed"; return -1; }
@@ -1793,13 +1815,17 @@ static int ps_load_file(const char *path, uint8_t *out, size_t cap,
      * file merely because it is longer than the read buffer forced callers to
      * cut a separate parameter-set file out of the stream first. */
     if (!sps) {
-        *why = (rn == sizeof raw) ? "ps_file_too_large" : "ps_missing_sps";
+        *why = truncated_tail ? "ps_nal_truncated" : "ps_missing_sps";
         return -1;
     }
     if (!pps) {
-        *why = (rn == sizeof raw) ? "ps_file_too_large" : "ps_missing_pps";
+        *why = truncated_tail ? "ps_nal_truncated" : "ps_missing_pps";
         return -1;
     }
+    /* Found both in front of the cut: usable.  Note in the log that the scan
+     * only covered the prefix, so no one reads this as whole-file validation. */
+    if (truncated_tail)
+        *why = "ps_validated_prefix_only";
     if (pps_ref != sps_id) { *why = "ps_sps_id_mismatch"; return -1; }
 
     /* Assemble: 4-byte start code + NAL, twice. */
