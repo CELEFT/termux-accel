@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Extract the SPS/PPS pair from an Annex-B H.264 stream.
 
-TVA_VA_PS_FILE wants a small file holding just the parameter sets; pointing it
-at a whole stream used to "work" only by accident and is now refused when the
-file exceeds the driver's 1 MiB read buffer.  This produces the file it wants.
+TVA_VA_PS_FILE accepts a whole stream when its parameter sets fall inside the
+driver's 1 MiB read window.  When they do not, the driver cannot reach them and
+reports ps_nal_truncated; this tool produces the small file that works in that
+case.
 
     scripts/extract-ps.py testdata/h264_baseline.h264 /tmp/ps.bin
     TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...

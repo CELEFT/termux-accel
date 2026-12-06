@@ -2,11 +2,13 @@
 
 > 本文件由 `doc/` 下 11 份独立文档合并而成（2026-12-06）。原文按章节完整保留，
 > 未删改；历史实验记录中的结论以其发生时的代码状态为准，可能与今天的实现不同。
+> **第 8 章起是历史章节**（ffmpeg 停滞诊断、B1/AU 实验、P0 验收、AV1 4K 问题、评审记录），
+> 反映的是其编写时的代码状态；与当前实现的差异以第 1 章为准。
 > **阅读顺序建议**：先看第 1 章的当前状态摘要，再按需查阅后续章节。
 
 ## 目录
 
-1. 当前状态摘要（2026-12-06，HEAD `87c293f`）
+1. 当前状态摘要（2026-12-06，HEAD `ce8d99a`）
 2. 使用说明（USAGE）
 3. VA-API 驱动说明（VAAPI）
 4. H.264 PPS / L0 验证（H264-PPS-L0-VALIDATION）
@@ -51,21 +53,30 @@ MediaCodec CSD 提交时序、pipeline depth、参数集内容本身的正确性
 
 - `vaapi/tva_h264_sps.c`：SPS/PPS 构造器，写入临时缓冲，成功才拷出；
   入口判空、Exp-Golomb 溢出保护、PPS 字段范围校验。
-- `vaapi/tva_va.c`：`ps_load_file()` 校验参数集文件（完整读取、NAL 边界、
-  SPS/PPS 均需存在、PPS↔SPS ID 关联、按内容判定重复/冲突）；
+- `vaapi/tva_va.c`：`ps_load_file()` 校验参数集文件（1 MiB 窗口扫描 + 窗口边界
+  NAL 截断检测、SPS/PPS 均需存在、PPS↔SPS ID 关联、按内容判定重复/冲突）；
   合成路径的 L0 fail-closed。
 - `vaapi/tva_h264_pps_test.c`：`make -C vaapi test-pps`，期望 PPS 由**码流运行时解析**得到。
 
 ## 1.5 参数集提取
 
-`TVA_VA_PS_FILE` 可以直接指向视频文件本身 —— 参数集通常在开头，驱动扫描到
-完整且匹配的一对即采用：
+`TVA_VA_PS_FILE` 可以直接指向视频文件本身 —— 参数集通常在开头，驱动在
+**前 1 MiB 读取窗口**内扫描；窗口内有一对完整、ID 匹配且无冲突定义的 SPS/PPS
+即采用：
 
 ```sh
 TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=testdata/h264_baseline.h264 ffmpeg ...
 ```
 
-若视频文件的参数集不在读取窗口内，可以先用提取工具切出小文件：
+窗口边界上的 NAL 不会被当成完整 NAL：驱动先取文件真实大小，判断窗口是否覆盖
+整个文件；覆盖不到时，扫描到被切断的 NAL 就停止 —— 此前已找到 SPS+PPS（且
+PPS 引用的 SPS 与之一致）则采用（日志标注 `ps_validated_prefix_only`，不声称
+校验了整个文件），未找齐则拒绝（`ps_nal_truncated`）。
+
+若视频文件的参数集在第 1 MiB 之后，当前实现**不会继续往后读**：扫描只覆盖窗口，
+找不到就拒绝 —— 窗口末尾有被切断的 NAL 时 reason 是 `ps_nal_truncated`；整个文件
+本来就在窗口内、确实没有参数集时，报的是 `ps_missing_sps` / `ps_missing_pps`。
+这时先用提取工具切出小文件：
 
 ```sh
 scripts/extract-ps.py testdata/h264_baseline.h264 /tmp/ps.bin
@@ -84,9 +95,14 @@ TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...
 
 | 项 | 状态 |
 |---|---|
-| `TVA_VA_PS_FILE` 可直接指向视频文件（扫到完整参数集即采用） | IMPLEMENTED + DEVICE TESTED |
+| `TVA_VA_PS_FILE` 可直接指向视频文件（1 MiB 窗口内扫到完整参数集即采用） | IMPLEMENTED + DEVICE TESTED |
 | 参数集提取工具 `scripts/extract-ps.py` | IMPLEMENTED + DEVICE TESTED |
+| NAL 截断检测（窗口边界：跨边界 NAL 不当作完整 NAL） | IMPLEMENTED + DEVICE TESTED |
+| 流式扫描（读整个文件） | NOT IMPLEMENTED（参数集在第 1 MiB 之后的文件被拒绝，不是被读取） |
+| NAL 完整性（forbidden_zero_bit、EPB 合法性、NAL 真正结束） | NOT IMPLEMENTED（只校验 NAL header 的位置与类型，未做完整语法校验） |
 | 多 PPS：仅支持单 SPS + 单 PPS | IMPLEMENTED（自动化用例未覆盖） |
+| 不同 PPS ID 的自动化 fixture | NOT IMPLEMENTED（代码接受任意 PPS ID，但还没有已跑通的用例） |
+| FFmpeg 第 4 帧停滞定位（第 8 章） | NOT RUN |
 | `have_pic` 生命周期实测 | NOT MEASURED |
 | 多 slice 参数冲突拒绝 | NOT IMPLEMENTED |
 | `make check-vaapi` | NOT IMPLEMENTED |
@@ -95,6 +111,11 @@ TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...
 | 编码后端真机验证 | NOT IMPLEMENTED |
 | dma-buf / DRM PRIME / fence | NOT IMPLEMENTED |
 | 性能基准 | NOT RUN |
+
+截断检测的实测依据（`ce8d99a` 提交记录，2026-12-06）：1.2 MB 的流（参数集在开头）
+90/90；38 B 的提取文件 90/90；只有一条跨窗口边界 NAL 的 fixture 被
+`ps_nal_truncated` 拒绝。这只是"拒绝得对"，不等于 NAL 语法校验完整（见上表
+「NAL 完整性」「流式扫描」两行）。
 
 ---
 

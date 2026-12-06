@@ -1,6 +1,6 @@
 # 任务：为非 H.264 编码补齐参数集合成
 
-> 基线：`debug/ffmpeg-syncsurface-stall`，HEAD `851cf40`
+> 基线：`debug/ffmpeg-syncsurface-stall`，HEAD `ce8d99a`
 > 目标：让 `ffmpeg + VA-API` 路径能解 HEVC / AV1 / VP8 / VP9，而不只是 smoke 工具能解。
 
 ---
@@ -88,7 +88,60 @@ HEVC 其次（字段更多，但结构规整）；VP8/VP9 最后（国内内容�
 
 | 编码 | smoke | ffmpeg | 合成器 |
 |---|---|---|---|
-| H.264 | ✅ 90/90 | ✅ 90/90（需 `TVA_VA_PS_FILE` 或 `TVA_VA_PS_L0`） | **已完成** |
+| H.264 | ✅ 90/90 | ✅ 90/90（需 `TVA_VA_PS_FILE`——可指向视频文件，参数集须在前 1 MiB——或 `TVA_VA_PS_L0`） | **已完成** |
 | HEVC | ✅ 30/30 | ❌ | 未实现 |
 | AV1 | ✅ 30/30、**真实视频 60/60** | ❌ **真实视频 0 帧** | 未实现 |
 | VP8 / VP9 | 未测 | ❌ | 未实现 |
+
+## 10. 如何验证你的合成器
+
+**结论先行**：验收只认两个计数 —— 驱动日志里 `stored frame` 的行数，以及 daemon
+日志里 `oi>=0 && size>0` 的次数。**不看** ffmpeg 的 exit code，也**不看** `frame=`：
+软解回退同样给出 `exit 0` 和 `frame=60`，只有这两个计数能区分"解码器真的出帧"与
+"ffmpeg 自己解了"。
+
+以 `samples/real_av1_4k_60f.ivf`（AV1 Main，3840×2160，60 帧，真实内容）为例：
+
+```sh
+# 1) Termux 原生侧起 daemon（必须在原生侧；仓库路径按本机环境）
+pkill -f build-ndk/acceld; sleep 1
+TVA_MC_TRACE=1 TERMUX_ACCEL_VDEC_BACKEND=vdec.mediacodec \
+  build-ndk/acceld -v -t \
+  > /data/data/com.termux/files/usr/tmp/acceld.log 2>&1 &
+
+# 2) 容器侧跑 ffmpeg（合成器接在哪条路径，就打开哪个开关）
+cd /home/CELEFT/dsh/qq/termux-accel
+export LIBVA_DRIVERS_PATH=$PWD/vaapi LIBVA_DRIVER_NAME=tva DISPLAY=:0
+export TVA_VA_SLOT_BYTES=13000000        # 4K 一帧 12,441,600 B，下行槽要放得下
+
+TVA_VA_DEBUG=1 \
+ffmpeg -init_hw_device vaapi=va::0 -hwaccel vaapi -hwaccel_device va \
+       -f ivf -i samples/real_av1_4k_60f.ivf -an -f null - \
+       2> /tmp/ff-av1.log
+
+# 3) 数两个计数，都应为 ≥ 60
+grep -c 'stored frame' /tmp/ff-av1.log
+grep -cE 'mc-out\] oi=[0-9]+ size=[1-9][0-9]*' \
+     /data/data/com.termux/files/usr/tmp/acceld.log
+```
+
+**判读**（HEVC / VP9 同理，换 `-f`、尺寸和输入文件）：
+
+| 现象 | 含义 |
+|---|---|
+| 两个计数都 ≥ 60 | 合成器接对了；再补 smoke 的 `luma sum` 非零与两次独立运行一致 |
+| 驱动计数 0，且 `[tva-va]` 出现 `..._REFUSED: reason=` | 驱动在递交前就拒绝了：参数集不合法或字段不可得，按 reason 排查 |
+| daemon 有 `queued`、`mc-out` 里没有 `size>0` 的行 | 输入到了但解码器不出帧，回 §4 查"哪个字段没给对" |
+| daemon 出帧、驱动 `stored frame` 少于帧数 | 驱动侧 surface / SyncSurface 配对问题，不是合成器问题 |
+| ffmpeg 有 `frame=60`，但驱动没有任何 `[tva-va]` 日志 | ffmpeg 回落软解，这次运行与 VA-API 无关；查 `-hwaccel*` 与 `LIBVA_DRIVERS_PATH` |
+
+同一份文件的 smoke 路径是**对照**，不是验收：它用码流自带的参数集，证明硬件能解
+这段内容。
+
+```sh
+vaapi/tva_va_smoke samples/real_av1_4k_60f.ivf 3840 2160 av1
+# 期望：result PASS、60/60、luma sum 非零
+```
+
+AV1 的 ffmpeg 路径当前应为 0 帧（§9）。先把这个"0 帧基线"跑出来再改代码，
+免得把环境或尺寸变化当成合成器的效果。
