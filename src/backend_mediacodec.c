@@ -325,6 +325,14 @@ static int mc_configure(struct mc_ctx *c, const struct accel_hello *hello)
         }
     }
 
+    /* Unconditional, and deliberately so: "no codec was ever configured" and
+     * "a codec was configured and produced nothing" are indistinguishable in
+     * the daemon log without this, and that ambiguity cost two debugging
+     * rounds.  It fires once or twice per session. */
+    fprintf(stderr, "[mc] configure: codec=%d mime=%s %dx%d declared=%dx%d\n",
+            c->codec_id, mc_mime(c->codec_id) ? mc_mime(c->codec_id) : "?",
+            c->w, c->h, c->declared_w, c->declared_h);
+
     AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, mc_mime(c->codec_id));
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, c->w);
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, c->h);
@@ -373,6 +381,7 @@ static int mc_configure(struct mc_ctx *c, const struct accel_hello *hello)
     if (!c->codec) {
         snprintf(c->why, sizeof(c->why), "no decoder for %s",
                  mc_mime(c->codec_id));
+        fprintf(stderr, "[mc] configure FAILED: createDecoderByType\n");
         AMediaFormat_delete(fmt);
         return -1;
     }
@@ -395,6 +404,7 @@ static int mc_configure(struct mc_ctx *c, const struct accel_hello *hello)
         AMediaCodec_delete(c->codec);
         c->codec = NULL;
         snprintf(c->why, sizeof(c->why), "configure failed (%d)", (int)st);
+        fprintf(stderr, "[mc] configure FAILED: AMediaCodec_configure=%d\n", (int)st);
         return -1;
     }
 
@@ -404,8 +414,10 @@ static int mc_configure(struct mc_ctx *c, const struct accel_hello *hello)
         AMediaCodec_delete(c->codec);
         c->codec = NULL;
         snprintf(c->why, sizeof(c->why), "start failed (%d)", (int)st);
+        fprintf(stderr, "[mc] configure FAILED: AMediaCodec_start=%d\n", (int)st);
         return -1;
     }
+    fprintf(stderr, "[mc] configure: started ok\n");
     return 0;
 }
 
@@ -469,9 +481,11 @@ static int mc_context_create(void **ctx_out, const struct accel_hello *hello)
     c->declared_codec = -1;
 
     if (mc_configure(c, hello) < 0) {
+        fprintf(stderr, "[mc] context creation FAILED (configure)\n");
         free(c);
         return -1;
     }
+    fprintf(stderr, "[mc] context ready\n");
     *ctx_out = c;
     return 0;
 }
