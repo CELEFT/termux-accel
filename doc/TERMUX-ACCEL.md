@@ -56,17 +56,28 @@ MediaCodec CSD 提交时序、pipeline depth、参数集内容本身的正确性
   合成路径的 L0 fail-closed。
 - `vaapi/tva_h264_pps_test.c`：`make -C vaapi test-pps`，期望 PPS 由**码流运行时解析**得到。
 
-## 1.5 B1 状态：PARTIAL
+## 1.5 参数集提取
+
+```sh
+scripts/extract-ps.py testdata/h264_baseline.h264 /tmp/ps.bin
+TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...
+```
+
+输出仅含 SPS+PPS（本测试流 38 B），NAL payload 逐字节复制，不重写不合成；
+缺 SPS、缺 PPS、两套不同定义、PPS 引用的 SPS 不存在，全部报错退出。
+实测：提取结果与已知正确文件逐字节一致，用它跑 ffmpeg 得到 90/90。
+
+## 1.6 B1 状态：PARTIAL
 
 合成路径需要显式 `TVA_VA_PS_L0`，尚未自动恢复 PPS 默认值。
 
-## 1.6 已知限制与未完成项
+## 1.7 已知限制与未完成项
 
 | 项 | 状态 |
 |---|---|
-| `TVA_VA_PS_FILE` 上限 1 MiB，超出即拒绝 | IMPLEMENTED（提取工具未实现） |
+| `TVA_VA_PS_FILE` 上限 1 MiB，超出即拒绝 | IMPLEMENTED |
+| 参数集提取工具 `scripts/extract-ps.py` | IMPLEMENTED + DEVICE TESTED |
 | 多 PPS：仅支持单 SPS + 单 PPS | IMPLEMENTED（自动化用例未覆盖） |
-| 参数集提取工具 | NOT IMPLEMENTED |
 | `have_pic` 生命周期实测 | NOT MEASURED |
 | 多 slice 参数冲突拒绝 | NOT IMPLEMENTED |
 | `make check-vaapi` | NOT IMPLEMENTED |
