@@ -147,6 +147,7 @@ struct tva_va_context {
      * stream's real height makes MediaCodec emit ZERO frames without an
      * error - see the struct comment in accel.h. */
     int          dec_cfg_sent;
+    int          eos_sent;
 
     /* ---- encoder state (entry == VAEntrypointEncSlice) ------------------ */
     VABufferID   pending_coded;   /* output buffer of the picture in flight */
@@ -664,6 +665,31 @@ static int submit_picture(struct tva_va_driver *d, struct tva_va_context *c)
 }
 
 /* ============================== decode helpers ========================== */
+
+/* Tell the daemon the stream ended.
+ *
+ * VA-API has no end-of-stream call, so this driver defines an EMPTY PICTURE -
+ * vaBeginPicture followed by vaEndPicture with no vaRenderPicture - as the
+ * flush.  ffmpeg does exactly that when it drains a decoder, and our smoke
+ * instrument does it explicitly. */
+static int dec_send_eos(struct tva_va_driver *d, struct tva_va_context *c)
+{
+    struct tva_va_link *l = link_require(d, TVA_VA_DECODE);
+    if (!l)
+        return -1;
+    int rc = tva_va_link_submit_iov(l, ACCEL_KIND_EOS, NULL, 0, NULL, 0, NULL);
+    for (int tries = 0; rc < 0 && tries < 64; tries++) {
+        (void)drain_once(d, 0, 0, NULL, 0);
+        (void)tva_wait(l->ch, TVA_RING_UP, 60);
+        rc = tva_va_link_submit_iov(l, ACCEL_KIND_EOS, NULL, 0, NULL, 0, NULL);
+    }
+    if (rc < 0) {
+        DBG("could not send EOS: uplink full");
+        return -1;
+    }
+    DBG("sent EOS");
+    return 0;
+}
 
 static uint32_t codec_of_profile(VAProfile p)
 {
@@ -1573,6 +1599,20 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
         if (s) s->status = VASurfaceSkipped;
         c->failed = 1;
         return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+
+    if (c->bs_len == 0) {
+        /* No slice data: this is a flush, not a picture. */
+        if (!c->eos_sent) {
+            if (dec_send_eos(d, c) < 0) {
+                c->failed = 1;
+                c->have_target = 0;
+                return VA_STATUS_ERROR_OPERATION_FAILED;
+            }
+            c->eos_sent = 1;
+        }
+        c->have_target = 0;
+        return VA_STATUS_SUCCESS;
     }
 
     /* Declare the picture size before the first unit.  Without this the

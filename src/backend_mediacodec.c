@@ -592,6 +592,30 @@ static int mc_execute(void *ctx, accel_task_t *t)
             t->flags |= ACCEL_TF_ACCEPTED;
             return 0;
         }
+
+        if (dh.magic == ACCEL_FRAME_MAGIC && dh.kind == ACCEL_KIND_EOS) {
+            /* End of stream, sent as an empty unit.  MediaCodec holds its last
+             * pictures back until it is told the stream ended, so without this
+             * a session that submitted N pictures reports N-2 or N-3, which
+             * reads as a stalled decoder rather than as a missing flush. */
+            if (c->codec && !c->eos_queued) {
+                ssize_t ei = AMediaCodec_dequeueInputBuffer(c->codec,
+                                                            MC_INPUT_TIMEOUT_US);
+                if (ei == AMEDIACODEC_INFO_TRY_AGAIN_LATER)
+                    return 0;            /* backpressure: leave it in the ring */
+                if (ei < 0) {
+                    snprintf(c->why, sizeof(c->why),
+                             "dequeueInputBuffer(EOS) error %zd", ei);
+                    c->failed = 1;
+                    return -1;
+                }
+                AMediaCodec_queueInputBuffer(c->codec, (size_t)ei, 0, 0, 0,
+                                             AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
+                c->eos_queued = 1;
+            }
+            t->flags |= ACCEL_TF_ACCEPTED;
+            return 0;
+        }
     }
 
     /* A codec that has not been told its MIME cannot have been configured.

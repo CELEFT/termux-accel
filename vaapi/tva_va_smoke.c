@@ -235,6 +235,11 @@ int main(int argc, char **argv)
             }
         }
     }
+    /* Flush: an empty picture is this driver's end-of-stream.  Without it
+     * MediaCodec keeps the last pictures and the count comes up short. */
+    if (vaBeginPicture(dpy, ctx, surf[0]) == VA_STATUS_SUCCESS)
+        (void)vaEndPicture(dpy, ctx);
+
     /* Drain the tail. */
     for (size_t k = 0; k < NSURF; k++) {
         if (!ring_have[k]) continue;
