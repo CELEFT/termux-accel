@@ -17,7 +17,8 @@ DRVDIR  ?= /usr/lib/$(shell $(CC) -dumpmachine)/dri
 
 OBJ     := obj
 TARGET  := tva_drv_video.so
-OBJS    := $(OBJ)/tva_va.o $(OBJ)/tva_link.o $(OBJ)/tva_va_stubs.o $(OBJ)/tva.o
+OBJS    := $(OBJ)/tva_va.o $(OBJ)/tva_link.o $(OBJ)/tva_va_stubs.o \
+           $(OBJ)/tva_h264_sps.o $(OBJ)/tva.o
 
 .PHONY: all check install smoke clean
 

@@ -149,6 +149,12 @@ struct tva_va_context {
     int          dec_cfg_sent;
     int          eos_sent;
 
+    /* ffmpeg does not forward the parameter sets, only the slice.  The driver
+     * rebuilds SPS/PPS from this buffer on the first picture. */
+    VAPictureParameterBufferH264 pic;
+    int          have_pic;
+    int          ps_sent;
+
     /* ---- encoder state (entry == VAEntrypointEncSlice) ------------------ */
     VABufferID   pending_coded;   /* output buffer of the picture in flight */
     int          have_coded;
@@ -540,6 +546,11 @@ static int drain_once(struct tva_va_driver *d, int encode, uint32_t want,
 
 /* Defined in the decode-helper section below; needed by submit_picture. */
 static uint32_t codec_of_profile(VAProfile p);
+
+/* tva_h264_sps.c: rebuild an Annex-B SPS+PPS pair from the picture parameters.
+ * Returns 0 when the parameters are outside what the builder models. */
+size_t tva_h264_build_sps_pps(const VAPictureParameterBufferH264 *pic,
+                              VAProfile profile, uint8_t *out, size_t cap);
 
 /* ------------------------------------------------------- NAL submission */
 static size_t find_start_code(const uint8_t *b, size_t n, size_t from)
@@ -1555,6 +1566,16 @@ static VAStatus tva_RenderPicture(VADriverContextP ctx, VAContextID id,
         }
 
         switch (b->type) {
+        case VAPictureParameterBufferType:
+            /* Keep the newest picture parameters; the SPS/PPS builder needs
+             * them and ffmpeg supplies them in decoded form. */
+            if (b->size >= sizeof(VAPictureParameterBufferH264) &&
+                c->profile != VAProfileHEVCMain &&
+                c->profile != VAProfileHEVCMain10) {
+                memcpy(&c->pic, b->data, sizeof(c->pic));
+                c->have_pic = 1;
+            }
+            break;
         case VASliceDataBufferType:
         case VAEncCodedBufferType: {
             /* Only slice DATA is bitstream.  Slice PARAMETER buffers describe
@@ -1600,6 +1621,34 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
         if (s) s->status = VASurfaceSkipped;
         c->failed = 1;
         return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+
+    /* Speak the parameter sets ffmpeg never forwarded.
+     *
+     * OFF BY DEFAULT: the generated SPS does not parse yet (ffprobe reports
+     * width=0/height=0 on the 22-byte pair), so enabling it would hand
+     * MediaCodec a parameter set that contradicts the slices and break the
+     * decode path that currently works.  Opt in with TVA_VA_SPS_SYNTH=1 while
+     * working on it. */
+    if (!c->ps_sent && c->have_pic && getenv("TVA_VA_SPS_SYNTH")) {
+        uint8_t ps[512];
+        size_t n = tva_h264_build_sps_pps(&c->pic, c->profile, ps, sizeof(ps));
+        if (n > 0) {
+            /* One unit is correct here: the backend classifies a submission by
+             * its FIRST NAL, sees SPS, and appends the whole blob to the
+             * codec-specific data - which is exactly the Annex-B CSD
+             * MediaCodec wants. */
+            if (submit_unit(d, ps, n, c->target, 0) < 0) {
+                c->failed = 1;
+                c->have_target = 0;
+                return VA_STATUS_ERROR_OPERATION_FAILED;
+            }
+            DBG("synthesised SPS+PPS (%zu bytes) from the picture parameters", n);
+        } else {
+            DBG("could not synthesise SPS/PPS for profile %d - stream will have "
+                "no parameter sets", (int)c->profile);
+        }
+        c->ps_sent = 1;
     }
 
     if (c->bs_len == 0) {
