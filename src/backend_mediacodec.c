@@ -334,10 +334,19 @@ static int mc_configure(struct mc_ctx *c, const struct accel_hello *hello)
      * the codec pre-allocates its output pool and a mid-stream resolution
      * change does not need a reconfigure.  Smaller wastes memory; smaller
      * than the stream forces a reconfigure. */
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_WIDTH,
-                          c->w > 1920 ? c->w : 1920);
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_HEIGHT,
-                          c->h > 1088 ? c->h : 1088);
+    /* Adaptive playback is a property of the NAL-based codecs: their SPS can
+     * announce a new size mid-stream and the decoder must already own a big
+     * enough pool.  AV1, VP8 and VP9 carry no such thing, and constraining
+     * those decoders with an exactly-sized ceiling is at best ignored and at
+     * worst rejects the stream.  Measured: AV1 2560x1440 decodes, AV1
+     * 3840x2160 produces nothing at all, and the only config difference
+     * between them is these numbers. */
+    if (c->codec_id == MC_H264 || c->codec_id == MC_HEVC) {
+        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_WIDTH,
+                              c->w > 1920 ? c->w : 1920);
+        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_HEIGHT,
+                              c->h > 1088 ? c->h : 1088);
+    }
 
     /* "low-latency" as a literal string, not AMEDIAFORMAT_KEY_LOW_LATENCY:
      * that symbol is introduced in API 30 while this builds against 29.  The
@@ -708,6 +717,16 @@ static int mc_execute(void *ctx, accel_task_t *t)
      * milliseconds and sequential indices would otherwise collapse to zero. */
     AMediaCodec_queueInputBuffer(c->codec, (size_t)idx, 0, in_len,
                                  (int64_t)t->seq * 1000, 0);
+    {
+        /* Trace, because a decoder that accepts input and produces nothing is
+         * otherwise indistinguishable from one that never got the input. */
+        static int trace = -1;
+        if (trace < 0)
+            trace = getenv("TVA_MC_TRACE") ? 1 : 0;
+        if (trace)
+            fprintf(stderr, "[mc] queued seq=%llu codec=%d in_len=%zu cap=%zu\n",
+                    (unsigned long long)t->seq, c->codec_id, in_len, cap);
+    }
     t->flags |= ACCEL_TF_ACCEPTED;
     return 0;
 }
