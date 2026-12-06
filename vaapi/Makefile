@@ -1,0 +1,70 @@
+# termux-accel VA-API driver
+#
+# SPDX-License-Identifier: MIT
+#
+#   make            build tva_drv_video.so
+#   make check      verify the entry point and load it with vainfo
+#   make install    copy into $(DESTDIR)$(DRVDIR)
+#
+# The driver is container-side: it is built with the HOST compiler for the
+# container's libc, NOT with the NDK.  Only the daemon (../src) is cross-built.
+
+CC      ?= gcc
+CFLAGS  ?= -O2 -Wall -Wextra -std=c11
+CFLAGS  += -I../include -fPIC
+LDLIBS  ?=
+DRVDIR  ?= /usr/lib/$(shell $(CC) -dumpmachine)/dri
+
+OBJ     := obj
+TARGET  := tva_drv_video.so
+OBJS    := $(OBJ)/tva_va.o $(OBJ)/tva_link.o $(OBJ)/tva_va_stubs.o $(OBJ)/tva.o
+
+.PHONY: all check install smoke clean
+
+all: $(TARGET)
+
+$(OBJ):
+	mkdir -p $(OBJ)
+
+# src/tva.c is the shared client half of the protocol (rings, eventfd,
+# SCM_RIGHTS).  Compiling it here means the driver and the daemon agree on the
+# ring layout by construction rather than by two copies of a comment.
+$(OBJ)/tva.o: ../src/tva.c ../include/tva.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OBJ)/%.o: %.c tva_va.h ../include/tva.h ../include/accel.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(TARGET): $(OBJS)
+	$(CC) -shared -o $@ $^ $(LDLIBS)
+
+# The symbol name libva looks for is formatted from ITS OWN VA_MAJOR/MINOR, so
+# check that we exported the expected ones rather than assuming.
+check: $(TARGET)
+	@echo "entry points exported:"
+	@nm -D --defined-only $(TARGET) | grep -o '__vaDriverInit[A-Za-z0-9_]*' | sort | sed 's/^/  /'
+	@echo "driver loads (LIBVA_DRIVER_NAME=tva):"
+	@LIBVA_DRIVERS_PATH=$(CURDIR) LIBVA_DRIVER_NAME=tva vainfo 2>&1 | sed 's/^/  /' | head -25 || true
+
+install: $(TARGET)
+	install -d $(DESTDIR)$(DRVDIR)
+	install -m644 $(TARGET) $(DESTDIR)$(DRVDIR)/$(TARGET)
+	@echo "installed to $(DESTDIR)$(DRVDIR)/$(TARGET)"
+	@echo "consumers need: export LIBVA_DRIVER_NAME=tva"
+	@echo "                (and LIBVA_DRIVERS_PATH=$(DESTDIR)$(DRVDIR) if not the default)"
+
+# The acceptance instrument.  Uses the PUBLIC libva API, exactly like ffmpeg,
+# so a fault it finds is a fault an application would hit.
+SMOKE   := tva_va_smoke
+ENCSMOKE:= tva_va_enc_smoke
+
+$(SMOKE): tva_va_smoke.c
+	$(CC) -O2 -Wall -Wextra -std=c11 -o $@ $< -lva -lva-x11 -lX11
+
+$(ENCSMOKE): tva_va_enc_smoke.c
+	$(CC) -O2 -Wall -Wextra -std=c11 -o $@ $< -lva -lva-x11 -lX11
+
+smoke: $(SMOKE) $(ENCSMOKE)
+
+clean:
+	rm -rf $(OBJ) $(TARGET) $(SMOKE) $(ENCSMOKE)

@@ -1,0 +1,1756 @@
+/*
+ * tva_va.c - the termux-accel VA-API driver (decode side)
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * libva dlopen()s this .so, calls __vaDriverInit_1_23() and thereafter routes
+ * every VA-API call here.  See tva_va.h for why the driver is standalone and
+ * why it never opens /dev/dri.
+ *
+ * THE ONE DESIGN DECISION THAT MATTERS
+ *
+ * Decoded frames must be paired with the surface the application submitted
+ * for them.  With B-frames, MediaCodec emits frames in DISPLAY order while
+ * the application created its VA surfaces in DECODE order, so "hand back the
+ * Nth output to the Nth surface" is wrong and the error only becomes visible
+ * on screen.
+ *
+ * The protocol already solves this: the daemon passes the submission's seq to
+ * MediaCodec as presentationTimeUs and reads it back off the output frame
+ * (src/backend_mediacodec.c), so every ACCEL_KIND_VIDEO frame carries the seq
+ * of the exact submission that produced it.  We record which surface each
+ * submission belonged to and route the frame accordingly.  Pairing is exact,
+ * not FIFO.
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "tva_va.h"
+
+/* The encoder parameter buffers are PER PROFILE: H.264's sequence parameter
+ * buffer counts picture size in macroblocks, HEVC's counts luma samples.  Two
+ * headers, two parsers - a single generic one would silently read the wrong
+ * fields and configure the codec for the wrong resolution. */
+#include <va/va_enc_h264.h>
+#include <va/va_enc_hevc.h>
+
+#include <errno.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* --------------------------------------------------------------- logging */
+static int va_debug_on(void)
+{
+    static int d = -1;
+    if (d < 0)
+        d = getenv("TVA_VA_DEBUG") ? 1 : 0;
+    return d;
+}
+#define DBG(...)                                                              \
+    do {                                                                      \
+        if (va_debug_on()) {                                                  \
+            fprintf(stderr, "[tva-va] " __VA_ARGS__);                         \
+            fputc('\n', stderr);                                              \
+        }                                                                     \
+    } while (0)
+
+/* ---------------------------------------------------- profiles we expose */
+/* Only profiles with a real MediaCodec decoder behind them are advertised.
+ * Announcing a profile we cannot decode is worse than omitting it: the
+ * application picks it and then fails at the first frame with no explanation. */
+struct prof_ent { VAProfile profile; VAEntrypoint entry; };
+
+static const struct prof_ent k_prof_entries[] = {
+    { VAProfileH264ConstrainedBaseline, VAEntrypointVLD },
+    { VAProfileH264Main,                VAEntrypointVLD },
+    { VAProfileH264High,                VAEntrypointVLD },
+    { VAProfileHEVCMain,                VAEntrypointVLD },
+    { VAProfileHEVCMain10,              VAEntrypointVLD },
+    { VAProfileVP8Version0_3,           VAEntrypointVLD },
+    { VAProfileVP9Profile0,             VAEntrypointVLD },
+
+    /* Encode.  Advertised only for the codecs the daemon's venc.mediacodec
+     * backend actually creates (measured: createEncoderByType succeeds for
+     * video/avc, video/hevc and video/x-vnd.on2.vp8 on the target device). */
+    { VAProfileH264ConstrainedBaseline, VAEntrypointEncSlice },
+    { VAProfileH264Main,                VAEntrypointEncSlice },
+    { VAProfileH264High,                VAEntrypointEncSlice },
+    { VAProfileHEVCMain,                VAEntrypointEncSlice },
+};
+#define N_PROF_ENT (sizeof(k_prof_entries) / sizeof(k_prof_entries[0]))
+
+/* ----------------------------------------------------------------- state */
+struct tva_va_surface {
+    int             used;
+    int             width, height;   /* visible */
+    int             stride;          /* ours, 64-byte aligned */
+    int             format;
+    size_t          bytes;
+    uint8_t        *mem;
+    VASurfaceStatus status;
+    /* Set when this surface was handed to an encoder, so vaSyncSurface knows
+     * which direction it is waiting on.  The surface id alone cannot tell:
+     * the same VA surface type is used for decode output and encode input. */
+    VABufferID     enc_coded;
+    int            enc_pending;
+};
+
+struct tva_va_buffer {
+    int          used;
+    VABufferType type;
+    size_t       size;               /* bytes */
+    unsigned int num_elements;
+    void        *data;
+    int          aliases_surface;    /* image buffers: do not free */
+    VASurfaceID  surface;
+    int          coded_valid;        /* encoder output landed in here */
+};
+
+struct tva_va_image {
+    int          used;
+    VAImage      img;
+    VASurfaceID  surface;
+};
+
+struct tva_va_config {
+    int          used;
+    VAProfile    profile;
+    VAEntrypoint entry;
+    unsigned int rt_format;
+    unsigned int rc_mode;      /* VA_RC_*, encode only */
+};
+
+struct tva_va_context {
+    int          used;
+    VAConfigID   config;
+    VAProfile    profile;
+    VAEntrypoint entry;
+    int          width, height;
+
+    uint8_t     *bs;                 /* accumulated bitstream for this picture */
+    size_t       bs_len, bs_cap;
+
+    VASurfaceID  target;
+    int          have_target;
+    uint64_t     n_submitted;
+    int          failed;
+
+    /* ACCEL_KIND_DECCFG is sent once, before the first picture.  Until it
+     * arrives the daemon has to guess the picture size, and a guess below the
+     * stream's real height makes MediaCodec emit ZERO frames without an
+     * error - see the struct comment in accel.h. */
+    int          dec_cfg_sent;
+
+    /* ---- encoder state (entry == VAEntrypointEncSlice) ------------------ */
+    VABufferID   pending_coded;   /* output buffer of the picture in flight */
+    int          have_coded;
+    int          cfg_sent;
+    uint32_t     enc_codec;       /* ACCEL_CODEC_* */
+    uint32_t     enc_w, enc_h;
+    uint32_t     enc_bitrate, enc_fps, enc_gop;
+    uint32_t     enc_profile, enc_level, enc_rc;
+};
+
+/* submission seq -> the surface whose picture it belongs to */
+#define TVA_VA_MAX_PEND 256
+struct tva_va_pend {
+    uint64_t    seq;
+    VASurfaceID surface;    /* decode: where the frame must land   */
+    VABufferID  coded;      /* encode: where the bitstream must go */
+    int         is_encode;
+    int         used;
+};
+
+struct tva_va_driver {
+    struct tva_va_link link;
+    int                link_tried;
+
+    struct tva_va_config  cfg[TVA_VA_MAX_CONFIGS];
+    struct tva_va_context ctx[TVA_VA_MAX_CONTEXTS];
+    struct tva_va_surface surf[TVA_VA_MAX_SURFACES];
+    struct tva_va_buffer  buf[TVA_VA_MAX_BUFFERS];
+    struct tva_va_image   img[TVA_VA_MAX_IMAGES];
+    struct tva_va_pend    pend[TVA_VA_MAX_PEND];
+
+    struct accel_video_fmt fmt;      /* newest geometry from the decoder */
+    int                    have_fmt;
+
+    /* Receive scratch.  Resident on purpose: a frame is up to ~3 MB at 1080p
+     * and malloc/free of that on every vaSyncSurface would show up as real
+     * time in a decoder that is otherwise just copying. */
+    uint8_t               *scratch;
+    size_t                 scratch_cap;
+};
+
+static struct tva_va_driver *D(VADriverContextP ctx)
+{
+    return (struct tva_va_driver *)ctx->pDriverData;
+}
+
+/* --------------------------------------------------------- handle lookup */
+static struct tva_va_config *cfg_get(struct tva_va_driver *d, VAConfigID id)
+{
+    if (id == 0 || id > TVA_VA_MAX_CONFIGS) return NULL;
+    struct tva_va_config *c = &d->cfg[id - 1];
+    return c->used ? c : NULL;
+}
+static struct tva_va_context *ctx_get(struct tva_va_driver *d, VAContextID id)
+{
+    if (id == 0 || id > TVA_VA_MAX_CONTEXTS) return NULL;
+    struct tva_va_context *c = &d->ctx[id - 1];
+    return c->used ? c : NULL;
+}
+static struct tva_va_surface *surf_get(struct tva_va_driver *d, VASurfaceID id)
+{
+    if (id == 0 || id > TVA_VA_MAX_SURFACES) return NULL;
+    struct tva_va_surface *s = &d->surf[id - 1];
+    return s->used ? s : NULL;
+}
+static struct tva_va_buffer *buf_get(struct tva_va_driver *d, VABufferID id)
+{
+    if (id == 0 || id > TVA_VA_MAX_BUFFERS) return NULL;
+    struct tva_va_buffer *b = &d->buf[id - 1];
+    return b->used ? b : NULL;
+}
+static struct tva_va_image *img_get(struct tva_va_driver *d, VAImageID id)
+{
+    if (id == 0 || id > TVA_VA_MAX_IMAGES) return NULL;
+    struct tva_va_image *i = &d->img[id - 1];
+    return i->used ? i : NULL;
+}
+
+static int id_alloc_cfg(struct tva_va_driver *d)
+{
+    for (int i = 0; i < TVA_VA_MAX_CONFIGS; i++)
+        if (!d->cfg[i].used) { d->cfg[i].used = 1; return i + 1; }
+    return 0;
+}
+static int id_alloc_ctx(struct tva_va_driver *d)
+{
+    for (int i = 0; i < TVA_VA_MAX_CONTEXTS; i++)
+        if (!d->ctx[i].used) { memset(&d->ctx[i], 0, sizeof(d->ctx[i])); d->ctx[i].used = 1; return i + 1; }
+    return 0;
+}
+static int id_alloc_surf(struct tva_va_driver *d)
+{
+    for (int i = 0; i < TVA_VA_MAX_SURFACES; i++)
+        if (!d->surf[i].used) { memset(&d->surf[i], 0, sizeof(d->surf[i])); d->surf[i].used = 1; return i + 1; }
+    return 0;
+}
+static int id_alloc_buf(struct tva_va_driver *d)
+{
+    for (int i = 0; i < TVA_VA_MAX_BUFFERS; i++)
+        if (!d->buf[i].used) { memset(&d->buf[i], 0, sizeof(d->buf[i])); d->buf[i].used = 1; return i + 1; }
+    return 0;
+}
+static int id_alloc_img(struct tva_va_driver *d)
+{
+    for (int i = 0; i < TVA_VA_MAX_IMAGES; i++)
+        if (!d->img[i].used) { memset(&d->img[i], 0, sizeof(d->img[i])); d->img[i].used = 1; return i + 1; }
+    return 0;
+}
+
+/* --------------------------------------------------------- pending pairs */
+static void pend_add(struct tva_va_driver *d, uint64_t seq, VASurfaceID s)
+{
+    for (int i = 0; i < TVA_VA_MAX_PEND; i++) {
+        if (!d->pend[i].used) {
+            d->pend[i].used = 1; d->pend[i].seq = seq; d->pend[i].surface = s;
+            d->pend[i].is_encode = 0;
+            return;
+        }
+    }
+    /* Table full: the application is far ahead of the decoder.  Overwrite the
+     * oldest entry rather than dropping the mapping, and say so. */
+    DBG("pending table full, overwriting oldest (codec is behind)");
+    d->pend[0].used = 1; d->pend[0].seq = seq; d->pend[0].surface = s;
+    d->pend[0].is_encode = 0;
+}
+
+static void pend_add_coded(struct tva_va_driver *d, uint64_t seq, VABufferID b)
+{
+    for (int i = 0; i < TVA_VA_MAX_PEND; i++) {
+        if (!d->pend[i].used) {
+            d->pend[i].used = 1; d->pend[i].seq = seq; d->pend[i].coded = b;
+            d->pend[i].is_encode = 1;
+            return;
+        }
+    }
+    DBG("pending table full, overwriting oldest (encoder is behind)");
+    d->pend[0].used = 1; d->pend[0].seq = seq; d->pend[0].coded = b;
+    d->pend[0].is_encode = 1;
+}
+static int pend_take(struct tva_va_driver *d, uint64_t seq, VASurfaceID *out)
+{
+    for (int i = 0; i < TVA_VA_MAX_PEND; i++) {
+        if (d->pend[i].used && !d->pend[i].is_encode && d->pend[i].seq == seq) {
+            *out = d->pend[i].surface;
+            d->pend[i].used = 0;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int pend_take_coded(struct tva_va_driver *d, uint64_t seq, VABufferID *out)
+{
+    for (int i = 0; i < TVA_VA_MAX_PEND; i++) {
+        if (d->pend[i].used && d->pend[i].is_encode && d->pend[i].seq == seq) {
+            *out = d->pend[i].coded;
+            d->pend[i].used = 0;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* ------------------------------------------------------------------ link */
+static struct tva_va_link *link_of(struct tva_va_driver *d,
+                                   enum tva_va_intent intent)
+{
+    if (!d->link_tried) {
+        d->link_tried = 1;
+        if (tva_va_link_open(&d->link, intent) == 0) {
+            DBG("connected: %s backend=%s v%u caps=0x%x down=%zu up=%zu",
+                d->link.path, d->link.backend[0] ? d->link.backend : "?",
+                d->link.version, d->link.caps,
+                (size_t)tva_ring_of(d->link.ch, TVA_RING_DOWN)->slot_size,
+                d->link.up_slot);
+        } else {
+            DBG("no daemon: %s", d->link.why);
+        }
+    }
+    return d->link.ch ? &d->link : NULL;
+}
+
+/* Ensure the link exists; returns the link or NULL (and leaves l->why set).
+ *
+ * The intent is only used the FIRST time: the hello is sent once and the
+ * daemon picks its backend from it.  A driver instance that decoded and then
+ * encoded would keep the decode session, which is why a mixed session needs a
+ * fresh driver instance rather than a re-negotiation. */
+static struct tva_va_link *link_require(struct tva_va_driver *d,
+                                        enum tva_va_intent intent)
+{
+    return link_of(d, intent);
+}
+
+/* ------------------------------------------------------------- surfaces */
+static int surf_alloc_mem(struct tva_va_surface *s, int w, int h)
+{
+    /* Even dimensions: YUV420 has no representation for an odd chroma plane,
+     * and rounding here is better than letting a later copy run off the end. */
+    if (w & 1) w++;
+    if (h & 1) h++;
+    s->width  = w;
+    s->height = h;
+    s->stride = (w + 63) & ~63;
+    s->bytes  = (size_t)s->stride * (size_t)h * 3 / 2;
+    s->mem    = calloc(1, s->bytes);
+    if (!s->mem) { s->bytes = 0; return -1; }
+    return 0;
+}
+
+/* Store one decoder frame into a surface, repacking from the decoder's
+ * geometry into ours.  MediaCodec hands back a buffer whose stride and slice
+ * height are the hardware's (Qualcomm aligns width to 128 and height to 32),
+ * and the interleaved UV plane starts at stride * slice_height - NOT at
+ * stride * height.  Reading it from the wrong offset yields chroma lifted out
+ * of luma, which looks like a green smear rather than an error. */
+static int surf_store_frame(struct tva_va_driver *d, VASurfaceID sid,
+                            const uint8_t *src, size_t len)
+{
+    struct tva_va_surface *s = surf_get(d, sid);
+    if (!s || !s->mem)
+        return -1;
+
+    int w = s->width, h = s->height;
+    int stride = s->width, slice = s->height;
+
+    if (d->have_fmt && d->fmt.stride) {
+        stride = (int)d->fmt.stride;
+        slice  = (int)(d->fmt.slice_height ? d->fmt.slice_height : (uint32_t)h);
+        if (d->fmt.width)  w = (int)d->fmt.width;
+        if (d->fmt.height) h = (int)d->fmt.height;
+        /* The crop rectangle is the visible region; trust it when present. */
+        if (d->fmt.crop_r > d->fmt.crop_l) w = d->fmt.crop_r - d->fmt.crop_l + 1;
+        if (d->fmt.crop_b > d->fmt.crop_t) h = d->fmt.crop_b - d->fmt.crop_t + 1;
+    }
+    if (w > s->width)  w = s->width;
+    if (h > s->height) h = s->height;
+    if (w <= 0 || h <= 0)
+        return -1;
+
+    size_t uv_off = (size_t)stride * (size_t)slice;
+    if (uv_off + (size_t)stride * (size_t)(h / 2) > len + (size_t)stride) {
+        /* Not enough data for the geometry we were told.  Refuse rather than
+         * read past the end and produce a plausible-looking wrong picture. */
+        DBG("frame too short: %zu bytes, need ~%zu (stride=%d slice=%d %dx%d)",
+            len, uv_off + (size_t)stride * (size_t)(h / 2), stride, slice, w, h);
+        return -1;
+    }
+
+    for (int y = 0; y < h; y++) {
+        size_t so = (size_t)y * (size_t)stride;
+        if (so + (size_t)w > len) return -1;
+        memcpy(s->mem + (size_t)y * (size_t)s->stride, src + so, (size_t)w);
+    }
+    uint8_t *dst_uv = s->mem + (size_t)s->stride * (size_t)s->height;
+    for (int y = 0; y < h / 2; y++) {
+        size_t so = uv_off + (size_t)y * (size_t)stride;
+        if (so + (size_t)w > len) return -1;
+        memcpy(dst_uv + (size_t)y * (size_t)s->stride, src + so, (size_t)w);
+    }
+    s->status = VASurfaceReady;
+    return 0;
+}
+
+/* Land one encoder bitstream in the app's VAEncCodedBufferType buffer.
+ *
+ * The application reads this through vaMapBuffer and expects a
+ * VACodedBufferSegment chain at the front, with segment.buf pointing at the
+ * bytes.  So the segment header and the payload share one allocation, and
+ * vaMapBuffer needs no special case: it already returns b->data. */
+static void coded_store(struct tva_va_driver *d, VABufferID id,
+                        const uint8_t *bits, size_t len)
+{
+    struct tva_va_buffer *b = buf_get(d, id);
+    if (!b || !b->data)
+        return;
+
+    const size_t hdr = sizeof(VACodedBufferSegment);
+    if (hdr + len > b->size) {
+        /* Truncating is better than refusing: the caller can still see that a
+         * frame arrived, and the log says exactly how much was lost.  A
+         * silently short bitstream would decode to a torn picture. */
+        DBG("bitstream %zu B does not fit coded buffer %zu B - truncated",
+            len, b->size);
+        len = b->size > hdr ? b->size - hdr : 0;
+    }
+
+    VACodedBufferSegment seg;
+    memset(&seg, 0, sizeof(seg));
+    seg.size       = (uint32_t)len;
+    seg.bit_offset = 0;
+    seg.status     = 0;
+    seg.buf        = (uint8_t *)b->data + hdr;
+    seg.next       = NULL;
+
+    memcpy(b->data, &seg, sizeof(seg));
+    if (len)
+        memcpy((uint8_t *)b->data + hdr, bits, len);
+    b->coded_valid = 1;
+}
+
+/* Drain finished work and file it under the submission that caused it.
+ *
+ * `encode` selects which pairing table is consulted, because the two
+ * directions land their results in different objects: a decoded frame goes
+ * into a VA surface, an encoded bitstream into a VA buffer.  Both use the seq
+ * the daemon carries through the codec, so neither depends on output order.
+ *
+ * Returns the number of results stored; *hit is set when `want` was among
+ * them. */
+static int drain_once(struct tva_va_driver *d, int encode, uint32_t want,
+                      int *hit, uint32_t timeout_ms)
+{
+    int stored = 0;
+    if (hit) *hit = 0;
+
+    struct tva_va_link *l = link_of(d, encode ? TVA_VA_ENCODE : TVA_VA_DECODE);
+    if (!l)
+        return -1;
+
+    if (d->scratch_cap < tva_ring_of(l->ch, TVA_RING_DOWN)->slot_size) {
+        size_t cap = (size_t)tva_ring_of(l->ch, TVA_RING_DOWN)->slot_size;
+        uint8_t *nb = realloc(d->scratch, cap);
+        if (!nb) return -1;
+        d->scratch = nb;
+        d->scratch_cap = cap;
+    }
+    uint8_t *scratch = d->scratch;
+
+    uint64_t deadline = tva_now_ns() + (uint64_t)timeout_ms * 1000000ull;
+    for (;;) {
+        size_t len = 0;
+        uint64_t seq = 0;
+        uint64_t left = 0;
+        uint64_t now = tva_now_ns();
+        if (now < deadline) left = (deadline - now) / 1000000ull;
+        int kind = tva_va_link_recv(l, scratch, d->scratch_cap, &len, &seq,
+                                   (uint32_t)left);
+        if (kind == -1 || kind == -2)
+            break;
+
+        if (kind == ACCEL_KIND_FORMAT) {
+            if (len >= sizeof(struct accel_video_fmt)) {
+                memcpy(&d->fmt, scratch, sizeof(d->fmt));
+                d->have_fmt = 1;
+                DBG("geometry %ux%u buf %ux%u stride %u slice %u crop %d,%d,%d,%d",
+                    d->fmt.width, d->fmt.height, d->fmt.buf_w, d->fmt.buf_h,
+                    d->fmt.stride, d->fmt.slice_height,
+                    d->fmt.crop_l, d->fmt.crop_t, d->fmt.crop_r, d->fmt.crop_b);
+            }
+            continue;
+        }
+
+        if (kind == ACCEL_KIND_ENCBITS) {
+            VABufferID coded = 0;
+            if (pend_take_coded(d, seq, &coded) < 0) {
+                DBG("bitstream seq=%llu has no coded buffer",
+                    (unsigned long long)seq);
+                continue;
+            }
+            coded_store(d, coded, scratch, len);
+            stored++;
+            if (hit && encode && coded == (VABufferID)want) *hit = 1;
+            if (hit && *hit) break;
+            continue;
+        }
+
+        if (kind != ACCEL_KIND_VIDEO)
+            continue;                     /* echo/EOS/unknown: nothing to store */
+
+        VASurfaceID sid = 0;
+        if (pend_take(d, seq, &sid) < 0) {
+            DBG("frame seq=%llu has no surface (already taken?)",
+                (unsigned long long)seq);
+            continue;
+        }
+        if (surf_store_frame(d, sid, scratch, len) == 0) {
+            DBG("stored frame seq=%llu -> surface %u (%zu bytes, %ux%u)",
+                (unsigned long long)seq, sid, len,
+                d->have_fmt ? d->fmt.width : 0u, d->have_fmt ? d->fmt.height : 0u);
+            stored++;
+            if (hit && !encode && sid == (VASurfaceID)want) *hit = 1;
+        }
+        if (hit && *hit)
+            break;                        /* the caller only waits for one */
+    }
+    return stored;
+}
+
+/* ------------------------------------------------------- NAL submission */
+static size_t find_start_code(const uint8_t *b, size_t n, size_t from)
+{
+    for (size_t i = from; i + 3 <= n; i++) {
+        if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1)
+            return i;
+        if (i + 4 <= n && b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 0 && b[i + 3] == 1)
+            return i;
+    }
+    return (size_t)-1;
+}
+
+/* Submit one unit, guaranteeing it starts with a start code.
+ *
+ * ONE UNIT PER SUBMISSION IS LOAD BEARING, not tidiness.  The daemon's
+ * MediaCodec backend decides what a submission IS by looking at its first NAL
+ * after the start code: parameter sets accumulate into the codec-specific
+ * data, anything else is fed to the decoder.  Batching SPS+PPS+slice into one
+ * submission therefore makes the whole batch look like a parameter set, the
+ * slice is swallowed into CSD, and the decoder produces ZERO frames while
+ * reporting no error at all. */
+static int submit_unit(struct tva_va_driver *d, const uint8_t *p, size_t len,
+                       VASurfaceID surf, int need_sc)
+{
+    struct tva_va_link *l = link_require(d, TVA_VA_DECODE);
+    if (!l) return -1;
+
+    static const uint8_t sc4[4] = { 0, 0, 0, 1 };
+    uint8_t *tmp = NULL;
+    const uint8_t *data = p;
+    size_t total = len;
+
+    if (need_sc) {
+        if (len + 4 > TVA_VA_MAX_NAL) return -1;
+        tmp = malloc(len + 4);
+        if (!tmp) return -1;
+        memcpy(tmp, sc4, 4);
+        memcpy(tmp + 4, p, len);
+        data = tmp;
+        total = len + 4;
+    }
+
+    uint64_t seq = 0;
+    int rc = tva_va_link_submit(l, data, total, &seq);
+
+    /* Uplink full is BACKPRESSURE, not an error.  MediaCodec only frees input
+     * buffers once its output has been collected, so the answer is to drain
+     * the downlink and let the daemon run - and then to keep doing it.
+     *
+     * The retry has to outlast the daemon's poll period.  acceld never calls
+     * tva_notify() on either ring; it sits in tva_wait(ch, ring, 50) and wakes
+     * on the 50 ms timeout.  A driver that drained once and retried
+     * immediately therefore always saw the ring still full and gave up -
+     * measured: the session stalled after exactly one ring's worth of
+     * submissions (8) while the daemon reported "session end: 8 results,
+     * 8 submissions".  Waiting past one poll period per attempt is what makes
+     * progress instead of a livelock. */
+    for (int tries = 0; rc < 0 && tries < 64; tries++) {
+        (void)drain_once(d, 0, 0, NULL, 0);
+        (void)tva_wait(l->ch, TVA_RING_UP, 60);
+        rc = tva_va_link_submit(l, data, total, &seq);
+    }
+    free(tmp);
+    if (rc < 0) {
+        DBG("uplink still full after %d retries (%zu bytes)", 64, total);
+        return -1;
+    }
+    pend_add(d, seq, surf);
+    return 0;
+}
+
+static int submit_picture(struct tva_va_driver *d, struct tva_va_context *c)
+{
+    if (!c->bs_len) {
+        DBG("EndPicture: nothing accumulated (RenderPicture saw no slice data)");
+        return 0;
+    }
+    DBG("EndPicture: %zu bitstream bytes, first=%02x%02x%02x%02x",
+        c->bs_len, c->bs[0], c->bs[1], c->bs[2], c->bs[3]);
+
+    const uint8_t *b = c->bs;
+    size_t n = c->bs_len;
+    size_t pos = find_start_code(b, n, 0);
+
+    if (pos == (size_t)-1) {
+        /* No Annex-B framing at all (VP8/VP9/AV1 carry whole frames).  Hand
+         * the unit over as-is; the backend feeds it straight to the codec. */
+        return submit_unit(d, b, n, c->target, 1);
+    }
+
+    /* Bytes before the first start code are a NAL that lost its prefix; give
+     * it one rather than discarding data the decoder needs. */
+    if (pos > 0 && submit_unit(d, b, pos, c->target, 1) < 0)
+        return -1;
+
+    while (pos != (size_t)-1) {
+        size_t next = find_start_code(b, n, pos + 3);
+        size_t end = (next == (size_t)-1) ? n : next;
+        if (end > pos) {
+            size_t sc = (b[pos + 2] == 1) ? 3 : 4;
+            unsigned t = 0;
+            if (pos + sc < end) {
+                unsigned h = b[pos + sc];
+                t = (c->profile == VAProfileHEVCMain ||
+                     c->profile == VAProfileHEVCMain10) ? ((h >> 1) & 0x3f)
+                                                       : (h & 0x1f);
+            }
+            DBG("  NAL len=%zu type=%u", end - pos, t);
+            if (submit_unit(d, b + pos, end - pos, c->target, 0) < 0)
+                return -1;
+        }
+        pos = next;
+    }
+    return 0;
+}
+
+/* ============================== decode helpers ========================== */
+
+static uint32_t codec_of_profile(VAProfile p)
+{
+    switch (p) {
+    case VAProfileH264ConstrainedBaseline:
+    case VAProfileH264Main:
+    case VAProfileH264High:            return ACCEL_CODEC_H264;
+    case VAProfileHEVCMain:
+    case VAProfileHEVCMain10:          return ACCEL_CODEC_HEVC;
+    case VAProfileVP8Version0_3:       return ACCEL_CODEC_VP8;
+    case VAProfileVP9Profile0:
+    case VAProfileVP9Profile1:
+    case VAProfileVP9Profile2:
+    case VAProfileVP9Profile3:         return ACCEL_CODEC_VP9;
+    default:                           return ACCEL_CODEC_UNKNOWN;
+    }
+}
+
+/* Tell the decoder what it is about to be fed: codec and picture size.
+ *
+ * The size is the one the application gave vaCreateContext, which for every
+ * real decoder is the SPS-derived size - so this is the earliest point in the
+ * VA-API flow where the truth is available, and it is before any slice is
+ * submitted. */
+static int dec_submit_cfg(struct tva_va_driver *d, struct tva_va_context *c)
+{
+    struct tva_va_link *l = link_require(d, TVA_VA_DECODE);
+    if (!l)
+        return -1;
+
+    struct accel_dec_cfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.codec   = codec_of_profile(c->profile);
+    cfg.width   = (uint32_t)(c->width  > 0 ? c->width  : 0);
+    cfg.height  = (uint32_t)(c->height > 0 ? c->height : 0);
+    cfg.profile = (uint32_t)c->profile;
+
+    uint64_t seq = 0;
+    int rc = tva_va_link_submit_iov(l, ACCEL_KIND_DECCFG,
+                                    &cfg, sizeof(cfg), NULL, 0, &seq);
+    for (int tries = 0; rc < 0 && tries < 64; tries++) {
+        (void)drain_once(d, 0, 0, NULL, 0);
+        (void)tva_wait(l->ch, TVA_RING_UP, 60);
+        rc = tva_va_link_submit_iov(l, ACCEL_KIND_DECCFG,
+                                    &cfg, sizeof(cfg), NULL, 0, &seq);
+    }
+    if (rc < 0) {
+        DBG("could not send decoder setup: uplink full");
+        return -1;
+    }
+    DBG("declared to daemon: codec=%u %ux%u profile=%u",
+        cfg.codec, cfg.width, cfg.height, cfg.profile);
+    return 0;
+}
+
+/* ============================== encode helpers ========================== */
+
+/* Read the per-profile sequence parameter buffer.  The two profiles do NOT
+ * share a layout: H.264 counts the picture in MACROBLOCKS (16 pixels each),
+ * HEVC in luma samples.  Treating them alike configures the codec for a
+ * resolution 16x too small, which the encoder then happily accepts. */
+static void enc_read_seq(struct tva_va_context *c, const void *data, size_t len)
+{
+    const int hevc = (c->profile == VAProfileHEVCMain ||
+                      c->profile == VAProfileHEVCMain10);
+    if (hevc) {
+        if (len < sizeof(VAEncSequenceParameterBufferHEVC)) return;
+        const VAEncSequenceParameterBufferHEVC *p = data;
+        c->enc_w       = p->pic_width_in_luma_samples;
+        c->enc_h       = p->pic_height_in_luma_samples;
+        c->enc_bitrate = p->bits_per_second;
+        c->enc_level   = p->general_level_idc;
+        c->enc_codec   = ACCEL_CODEC_HEVC;
+        /* intra_period is in FRAMES; MediaCodec's i-frame-interval is in
+         * SECONDS.  Assume 30 fps when the caller never told us: a GOP that is
+         * off by a factor is a quality knob, a GOP of zero is every frame an
+         * IDR and a bitrate blowout. */
+        c->enc_gop = p->intra_period ? (p->intra_period + 29u) / 30u : 1u;
+    } else {
+        if (len < sizeof(VAEncSequenceParameterBufferH264)) return;
+        const VAEncSequenceParameterBufferH264 *p = data;
+        c->enc_w       = (uint32_t)p->picture_width_in_mbs * 16u;
+        c->enc_h       = (uint32_t)p->picture_height_in_mbs * 16u;
+        c->enc_bitrate = p->bits_per_second;
+        c->enc_level   = p->level_idc;
+        c->enc_codec   = ACCEL_CODEC_H264;
+        c->enc_gop = p->intra_period ? (p->intra_period + 29u) / 30u : 1u;
+    }
+    c->enc_profile = (uint32_t)c->profile;
+    if (c->enc_gop == 0) c->enc_gop = 1;
+    DBG("encode seq: codec=%u %ux%u %u bps gop=%us level=%u",
+        c->enc_codec, c->enc_w, c->enc_h, c->enc_bitrate, c->enc_gop,
+        c->enc_level);
+}
+
+/* The picture parameter buffer is where the driver learns WHICH output buffer
+ * the bitstream must land in: both profiles carry a `coded_buf` field of type
+ * VAEncCodedBufferType. */
+static void enc_read_pic(struct tva_va_context *c, const void *data, size_t len)
+{
+    const int hevc = (c->profile == VAProfileHEVCMain ||
+                      c->profile == VAProfileHEVCMain10);
+    VABufferID coded = VA_INVALID_ID;
+    if (hevc) {
+        if (len < sizeof(VAEncPictureParameterBufferHEVC)) return;
+        coded = ((const VAEncPictureParameterBufferHEVC *)data)->coded_buf;
+    } else {
+        if (len < sizeof(VAEncPictureParameterBufferH264)) return;
+        coded = ((const VAEncPictureParameterBufferH264 *)data)->coded_buf;
+    }
+    if (coded != VA_INVALID_ID) {
+        c->pending_coded = coded;
+        c->have_coded = 1;
+    }
+}
+
+/* Submit an encode unit, surviving backpressure.
+ *
+ * Identical discipline to the decode side, and for the same measured reason:
+ * acceld never notifies, it wakes on a 50 ms poll, so a retry that does not
+ * outlast one poll period sees the ring still full and gives up. */
+static int enc_submit(struct tva_va_driver *d, struct tva_va_link *l,
+                      struct tva_va_context *c, uint32_t kind,
+                      const void *a, size_t alen,
+                      const void *b, size_t blen, uint64_t *seq_out)
+{
+    int rc = tva_va_link_submit_iov(l, kind, a, alen, b, blen, seq_out);
+    for (int tries = 0; rc < 0 && tries < 64; tries++) {
+        (void)drain_once(d, 1, 0, NULL, 0);
+        (void)tva_wait(l->ch, TVA_RING_UP, 60);
+        rc = tva_va_link_submit_iov(l, kind, a, alen, b, blen, seq_out);
+    }
+    if (rc < 0) {
+        DBG("uplink still full for an encode unit (%zu + %zu bytes)",
+            alen, blen);
+        c->failed = 1;
+    }
+    return rc;
+}
+
+/* Whole encode picture: configuration on first use, then the raw frame.
+ * Returns a VAStatus. */
+static VAStatus enc_end_picture(struct tva_va_driver *d, struct tva_va_context *c)
+{
+    if (!c->have_target)
+        return VA_STATUS_ERROR_INVALID_SURFACE;
+    struct tva_va_surface *s = surf_get(d, c->target);
+    if (!s || !s->mem) {
+        c->have_target = 0;
+        return VA_STATUS_ERROR_INVALID_SURFACE;
+    }
+
+    struct tva_va_link *l = link_require(d, TVA_VA_ENCODE);
+    if (!l) {
+        /* No daemon: fail loudly.  Handing back an empty coded buffer with
+         * VA_STATUS_SUCCESS is the silent-zero-output failure this project
+         * keeps refusing to produce. */
+        c->failed = 1;
+        c->have_target = 0;
+        s->enc_pending = 0;
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+
+    if (!c->have_coded) {
+        DBG("encode picture with no coded_buf: the picture parameter buffer "
+            "was never submitted");
+        c->failed = 1;
+        c->have_target = 0;
+        return VA_STATUS_ERROR_INVALID_BUFFER;
+    }
+    if (!c->enc_w || !c->enc_h) {
+        DBG("encode picture with no sequence parameter buffer");
+        c->failed = 1;
+        c->have_target = 0;
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    }
+    if ((uint32_t)s->width != c->enc_w || (uint32_t)s->height != c->enc_h)
+        DBG("encode geometry mismatch: surface %dx%d, stream %ux%u "
+            "(sending the surface, which is what actually holds pixels)",
+            s->width, s->height, c->enc_w, c->enc_h);
+
+    if (!c->cfg_sent) {
+        struct accel_enc_cfg cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.codec       = c->enc_codec;
+        cfg.width       = c->enc_w;
+        cfg.height      = c->enc_h;
+        cfg.bitrate     = c->enc_bitrate ? c->enc_bitrate : 4000000u;
+        cfg.framerate   = c->enc_fps ? c->enc_fps : 30u;
+        cfg.gop_seconds = c->enc_gop ? c->enc_gop : 1u;
+        cfg.profile     = c->enc_profile;
+        cfg.level       = c->enc_level;
+        cfg.rc_mode     = c->enc_rc;
+        if (enc_submit(d, l, c, ACCEL_KIND_ENCCFG, &cfg, sizeof(cfg),
+                       NULL, 0, NULL) < 0) {
+            c->have_target = 0;
+            return VA_STATUS_ERROR_OPERATION_FAILED;
+        }
+        c->cfg_sent = 1;
+        DBG("encoder configured: %s %ux%u %u bps",
+            c->enc_codec == ACCEL_CODEC_HEVC ? "HEVC" : "H.264",
+            c->enc_w, c->enc_h, cfg.bitrate);
+    }
+
+    struct accel_enc_frame fh;
+    memset(&fh, 0, sizeof(fh));
+    fh.width  = (uint32_t)s->width;
+    fh.height = (uint32_t)s->height;
+    fh.stride = (uint32_t)s->stride;
+    fh.layout = ACCEL_LAYOUT_NV12;
+
+    uint64_t seq = 0;
+    if (enc_submit(d, l, c, ACCEL_KIND_ENCFRAME, &fh, sizeof(fh),
+                   s->mem, s->bytes, &seq) < 0) {
+        c->have_target = 0;
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+    pend_add_coded(d, seq, c->pending_coded);
+    s->enc_coded   = c->pending_coded;
+    s->enc_pending = 1;
+    s->status      = VASurfaceRendering;
+
+    c->have_coded  = 0;
+    c->have_target = 0;
+    c->n_submitted++;
+    return VA_STATUS_SUCCESS;
+}
+
+/* ============================== libva entry points ====================== */
+
+static VAStatus tva_Terminate(VADriverContextP ctx)
+{
+    struct tva_va_driver *d = D(ctx);
+    if (!d) return VA_STATUS_SUCCESS;
+    for (int i = 0; i < TVA_VA_MAX_SURFACES; i++)
+        free(d->surf[i].mem);
+    for (int i = 0; i < TVA_VA_MAX_BUFFERS; i++)
+        free(d->buf[i].data);
+    for (int i = 0; i < TVA_VA_MAX_CONTEXTS; i++)
+        free(d->ctx[i].bs);
+    free(d->scratch);
+    tva_va_link_close(&d->link);
+    free(d);
+    ctx->pDriverData = NULL;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_QueryConfigProfiles(VADriverContextP ctx,
+                                        VAProfile *list, int *num)
+{
+    if (!list || !num) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    int n = 0;
+    for (size_t i = 0; i < N_PROF_ENT; i++) {
+        int seen = 0;
+        for (int j = 0; j < n; j++)
+            if (list[j] == k_prof_entries[i].profile) { seen = 1; break; }
+        if (!seen) list[n++] = k_prof_entries[i].profile;
+    }
+    *num = n;
+    (void)ctx;
+    DBG("QueryConfigProfiles -> %d", n);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_QueryConfigEntrypoints(VADriverContextP ctx,
+                                           VAProfile profile,
+                                           VAEntrypoint *list, int *num)
+{
+    if (!list || !num) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    int n = 0;
+    for (size_t i = 0; i < N_PROF_ENT; i++)
+        if (k_prof_entries[i].profile == profile)
+            list[n++] = k_prof_entries[i].entry;
+    *num = n;
+    (void)ctx;
+    if (!n) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_GetConfigAttributes(VADriverContextP ctx, VAProfile profile,
+                                        VAEntrypoint entry,
+                                        VAConfigAttrib *list, int num)
+{
+    if (!list) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    for (int i = 0; i < num; i++) {
+        switch (list[i].type) {
+        case VAConfigAttribRTFormat:
+            list[i].value = VA_RT_FORMAT_YUV420;
+            break;
+        case VAConfigAttribMaxPictureWidth:
+            list[i].value = 4096;
+            break;
+        case VAConfigAttribMaxPictureHeight:
+            list[i].value = 4096;
+            break;
+        case VAConfigAttribRateControl:
+            /* Only an encoder has a rate controller.  Reporting it for VLD
+             * would let a client ask a decoder for CBR and get silence. */
+            list[i].value = (entry == VAEntrypointEncSlice)
+                                ? (VA_RC_CBR | VA_RC_VBR)
+                                : VA_ATTRIB_NOT_SUPPORTED;
+            break;
+        default:
+            list[i].value = VA_ATTRIB_NOT_SUPPORTED;
+            break;
+        }
+    }
+    (void)ctx; (void)profile;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_CreateConfig(VADriverContextP ctx, VAProfile profile,
+                                 VAEntrypoint entry, VAConfigAttrib *list,
+                                 int num, VAConfigID *out)
+{
+    struct tva_va_driver *d = D(ctx);
+    if (!out) return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+    int ok = 0;
+    for (size_t i = 0; i < N_PROF_ENT; i++)
+        if (k_prof_entries[i].profile == profile && k_prof_entries[i].entry == entry)
+            ok = 1;
+    if (!ok) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+
+    int id = id_alloc_cfg(d);
+    if (!id) return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+    struct tva_va_config *c = &d->cfg[id - 1];
+    c->profile = profile;
+    c->entry   = entry;
+    c->rt_format = VA_RT_FORMAT_YUV420;
+    for (int i = 0; i < num; i++) {
+        if (list[i].type == VAConfigAttribRTFormat && list[i].value)
+            c->rt_format = list[i].value;
+        if (list[i].type == VAConfigAttribRateControl && list[i].value)
+            c->rc_mode = list[i].value;
+    }
+
+    *out = (VAConfigID)id;
+    DBG("CreateConfig profile=%d entry=%d -> id=%d", profile, entry, id);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_DestroyConfig(VADriverContextP ctx, VAConfigID id)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_config *c = cfg_get(d, id);
+    if (!c) return VA_STATUS_ERROR_INVALID_CONFIG;
+    c->used = 0;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_QueryConfigAttributes(VADriverContextP ctx, VAConfigID id,
+                                          VAProfile *profile,
+                                          VAEntrypoint *entry,
+                                          VAConfigAttrib *list, int *num)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_config *c = cfg_get(d, id);
+    if (!c) return VA_STATUS_ERROR_INVALID_CONFIG;
+    if (profile) *profile = c->profile;
+    if (entry)   *entry   = c->entry;
+    if (num)     *num     = 0;
+    (void)list;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_CreateContext(VADriverContextP ctx, VAConfigID cfg_id,
+                                  int width, int height, int flag,
+                                  VASurfaceID *targets, int num_targets,
+                                  VAContextID *out)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_config *c = cfg_get(d, cfg_id);
+    if (!c) return VA_STATUS_ERROR_INVALID_CONFIG;
+    if (!out) return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+    int id = id_alloc_ctx(d);
+    if (!id) return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+    struct tva_va_context *x = &d->ctx[id - 1];
+    x->config  = cfg_id;
+    x->profile = c->profile;
+    x->entry   = c->entry;
+    x->width   = width;
+    x->height  = height;
+    x->enc_rc  = c->rc_mode;
+    x->enc_profile = (uint32_t)c->profile;
+    x->enc_codec = (c->profile == VAProfileHEVCMain ||
+                    c->profile == VAProfileHEVCMain10)
+                       ? ACCEL_CODEC_HEVC : ACCEL_CODEC_H264;
+    (void)flag; (void)targets; (void)num_targets;
+
+    *out = (VAContextID)id;
+    DBG("CreateContext cfg=%d %dx%d -> id=%d", cfg_id, width, height, id);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_DestroyContext(VADriverContextP ctx, VAContextID id)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_context *x = ctx_get(d, id);
+    if (!x) return VA_STATUS_ERROR_INVALID_CONTEXT;
+    free(x->bs);
+    memset(x, 0, sizeof(*x));
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus make_surfaces(struct tva_va_driver *d, unsigned int format,
+                              unsigned int width, unsigned int height,
+                              VASurfaceID *surfaces, unsigned int num)
+{
+    if (!surfaces || !num) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    if (format != VA_RT_FORMAT_YUV420)
+        return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
+
+    unsigned int made = 0;
+    for (; made < num; made++) {
+        int id = id_alloc_surf(d);
+        if (!id) break;
+        struct tva_va_surface *s = &d->surf[id - 1];
+        s->format = (int)format;
+        s->status = VASurfaceReady;
+        if (surf_alloc_mem(s, (int)width, (int)height) < 0) {
+            s->used = 0;
+            break;
+        }
+        surfaces[made] = (VASurfaceID)id;
+    }
+    if (made < num) {
+        for (unsigned int i = 0; i < made; i++) {
+            struct tva_va_surface *s = surf_get(d, surfaces[i]);
+            if (s) { free(s->mem); memset(s, 0, sizeof(*s)); }
+        }
+        return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+    }
+    DBG("CreateSurfaces %ux%u x%u", width, height, num);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_CreateSurfaces(VADriverContextP ctx, int width, int height,
+                                   int format, int num, VASurfaceID *surfaces)
+{
+    return make_surfaces(D(ctx), (unsigned int)format, (unsigned int)width,
+                         (unsigned int)height, surfaces, (unsigned int)num);
+}
+
+static VAStatus tva_CreateSurfaces2(VADriverContextP ctx, unsigned int format,
+                                    unsigned int width, unsigned int height,
+                                    VASurfaceID *surfaces, unsigned int num,
+                                    VASurfaceAttrib *attribs,
+                                    unsigned int num_attribs)
+{
+    /* VA_SURFACE_ATTRIB_PIXEL_FORMAT carries a FOURCC (VA_FOURCC_NV12), NOT an
+     * RT format (VA_RT_FORMAT_*).  Conflating the two is a real bug that cost
+     * a debugging session: ffmpeg's AVHWFramesContext calls this with
+     * format=VA_RT_FORMAT_YUV420 AND lists NV12 as an attribute, so assigning
+     * the fourcc over `format` turned a perfectly valid request into
+     * "Failed to create surface: 22" and made ffmpeg silently fall back to
+     * software decoding.
+     *
+     * The attribute is validated, not applied: every surface this driver
+     * allocates is NV12, because that is what the decoder hands back. */
+    for (unsigned int i = 0; i < num_attribs; i++) {
+        if (attribs[i].flags != VA_SURFACE_ATTRIB_SETTABLE)
+            continue;
+        if (attribs[i].type == VASurfaceAttribPixelFormat) {
+            unsigned int fourcc = (unsigned int)attribs[i].value.value.i;
+            DBG("CreateSurfaces2 pixel format fourcc=0x%08x", fourcc);
+            switch (fourcc) {
+            case VA_FOURCC_NV12:
+            case VA_FOURCC_I420:
+            case VA_FOURCC_YV12:
+            case VA_FOURCC_NV21:
+                break;              /* all stored as NV12 here */
+            default:
+                DBG("CreateSurfaces2: unsupported fourcc 0x%08x", fourcc);
+                return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+            }
+        }
+    }
+    DBG("CreateSurfaces2 format=0x%x %ux%u x%u, %u attrib(s)",
+        format, width, height, num, num_attribs);
+    if (format == 0)
+        format = VA_RT_FORMAT_YUV420;
+    return make_surfaces(D(ctx), format, width, height, surfaces, num);
+}
+
+static VAStatus tva_DestroySurfaces(VADriverContextP ctx, VASurfaceID *list,
+                                    int num)
+{
+    struct tva_va_driver *d = D(ctx);
+    if (!list) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    for (int i = 0; i < num; i++) {
+        struct tva_va_surface *s = surf_get(d, list[i]);
+        if (!s) continue;
+        free(s->mem);
+        memset(s, 0, sizeof(*s));
+    }
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID cfg,
+                                           VASurfaceAttrib *list,
+                                           unsigned int *num)
+{
+    (void)ctx; (void)cfg;
+    if (!num) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    static const unsigned int supported[] = {
+        VASurfaceAttribPixelFormat, VASurfaceAttribMinWidth,
+        VASurfaceAttribMaxWidth, VASurfaceAttribMinHeight,
+        VASurfaceAttribMaxHeight, VASurfaceAttribMemoryType,
+    };
+    unsigned int n = 0;
+    if (!list) { *num = (unsigned int)(sizeof(supported)/sizeof(supported[0])); return VA_STATUS_SUCCESS; }
+    for (unsigned int i = 0; i < sizeof(supported)/sizeof(supported[0]); i++) {
+        if (n >= *num) break;
+        memset(&list[n], 0, sizeof(list[n]));
+        list[n].type = supported[i];
+        list[n].flags = VA_SURFACE_ATTRIB_GETTABLE;
+        switch (supported[i]) {
+        case VASurfaceAttribPixelFormat:
+            list[n].value.type = VAGenericValueTypeInteger;
+            list[n].value.value.i = VA_FOURCC_NV12;
+            break;
+        case VASurfaceAttribMinWidth:  case VASurfaceAttribMinHeight:
+            list[n].value.type = VAGenericValueTypeInteger;
+            list[n].value.value.i = 16;
+            break;
+        case VASurfaceAttribMaxWidth:  case VASurfaceAttribMaxHeight:
+            list[n].value.type = VAGenericValueTypeInteger;
+            list[n].value.value.i = 4096;
+            break;
+        case VASurfaceAttribMemoryType:
+            list[n].value.type = VAGenericValueTypeInteger;
+            list[n].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_VA;
+            break;
+        default: break;
+        }
+        n++;
+    }
+    *num = n;
+    return VA_STATUS_SUCCESS;
+}
+
+/* -------------------------------------------------------------- buffers */
+static VAStatus tva_CreateBuffer(VADriverContextP ctx, VAContextID ctx_id,
+                                 VABufferType type, unsigned int size,
+                                 unsigned int num_elements, void *data,
+                                 VABufferID *out)
+{
+    struct tva_va_driver *d = D(ctx);
+    if (!out) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    /* A decode context is not required for every buffer type (image buffers
+     * and the encode parameter buffers are created against a context too, but
+     * libva passes VA_INVALID_ID for the picture-level ones). */
+    if (ctx_id != VA_INVALID_ID && !ctx_get(d, ctx_id))
+        return VA_STATUS_ERROR_INVALID_CONTEXT;
+
+    size_t bytes = (size_t)size * (size_t)(num_elements ? num_elements : 1);
+    if (bytes == 0) bytes = 1;
+
+    int id = id_alloc_buf(d);
+    if (!id) return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+    struct tva_va_buffer *b = &d->buf[id - 1];
+    b->type = type;
+    b->size = bytes;
+    b->num_elements = num_elements ? num_elements : 1;
+    b->data = calloc(1, bytes);
+    if (!b->data) { b->used = 0; return VA_STATUS_ERROR_ALLOCATION_FAILED; }
+    if (data) memcpy(b->data, data, bytes);
+
+    *out = (VABufferID)id;
+    DBG("CreateBuffer type=%d size=%u n=%u -> id=%d", type, size,
+        num_elements, id);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_DestroyBuffer(VADriverContextP ctx, VABufferID id)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_buffer *b = buf_get(d, id);
+    if (!b) return VA_STATUS_ERROR_INVALID_BUFFER;
+    if (!b->aliases_surface)
+        free(b->data);
+    memset(b, 0, sizeof(*b));
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_BufferSetNumElements(VADriverContextP ctx, VABufferID id,
+                                         unsigned int n)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_buffer *b = buf_get(d, id);
+    if (!b) return VA_STATUS_ERROR_INVALID_BUFFER;
+    b->num_elements = n ? n : 1;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_MapBuffer(VADriverContextP ctx, VABufferID id, void **ptr);
+
+/* libva 2.19+ uses BUFFER INFO to validate a buffer id before it lets the
+ * application map it.  Leaving this as the generated stub made vaMapBuffer()
+ * return VA_STATUS_ERROR_UNIMPLEMENTED (20, "the requested function is not
+ * implemented") without ever reaching the driver - measured: a real decode
+ * stored 82 frames and the read-back still reported "not implemented".  The
+ * stub was the whole bug. */
+static VAStatus tva_BufferInfo(VADriverContextP ctx, VABufferID id,
+                               VABufferType *type, unsigned int *size,
+                               unsigned int *num_elements)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_buffer *b = buf_get(d, id);
+    if (!b) return VA_STATUS_ERROR_INVALID_BUFFER;
+    if (type) *type = b->type;
+    if (size) *size = (unsigned int)b->size;
+    if (num_elements) *num_elements = b->num_elements;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_MapBuffer2(VADriverContextP ctx, VABufferID id,
+                               void **ptr, uint32_t flags)
+{
+    (void)flags;
+    return tva_MapBuffer(ctx, id, ptr);
+}
+
+static VAStatus tva_MapBuffer(VADriverContextP ctx, VABufferID id, void **ptr)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_buffer *b = buf_get(d, id);
+    DBG("MapBuffer id=%u -> %s (%p)", id, b && b->data ? "ok" : "miss",
+        b ? b->data : NULL);
+    if (!b || !ptr) return VA_STATUS_ERROR_INVALID_BUFFER;
+    *ptr = b->data;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_UnmapBuffer(VADriverContextP ctx, VABufferID id)
+{
+    struct tva_va_driver *d = D(ctx);
+    if (!buf_get(d, id)) return VA_STATUS_ERROR_INVALID_BUFFER;
+    return VA_STATUS_SUCCESS;
+}
+
+/* --------------------------------------------------------------- images */
+static VAStatus tva_QueryImageFormats(VADriverContextP ctx, VAImageFormat *list,
+                                      int *num)
+{
+    if (!num) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    static const VAImageFormat nv12 = {
+        .fourcc = VA_FOURCC_NV12,
+        .byte_order = VA_LSB_FIRST,
+        .bits_per_pixel = 12,
+    };
+    if (list) list[0] = nv12;
+    *num = 1;
+    (void)ctx;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_CreateImage(VADriverContextP ctx, VAImageFormat *format,
+                                int width, int height, VAImage *image)
+{
+    struct tva_va_driver *d = D(ctx);
+    if (!format || !image) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    if (format->fourcc != VA_FOURCC_NV12)
+        return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+
+    int w = (width + 63) & ~63;
+    size_t bytes = (size_t)w * (size_t)height * 3 / 2;
+
+    int bid = id_alloc_buf(d);
+    if (!bid) return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+    struct tva_va_buffer *b = &d->buf[bid - 1];
+    b->type = VAImageBufferType;
+    b->size = bytes;
+    b->num_elements = 1;
+    b->data = calloc(1, bytes);
+    if (!b->data) { b->used = 0; return VA_STATUS_ERROR_ALLOCATION_FAILED; }
+
+    int iid = id_alloc_img(d);
+    if (!iid) { free(b->data); b->used = 0; return VA_STATUS_ERROR_MAX_NUM_EXCEEDED; }
+    struct tva_va_image *im = &d->img[iid - 1];
+    memset(&im->img, 0, sizeof(im->img));
+    im->img.image_id = (VAImageID)iid;
+    im->img.buf      = (VABufferID)bid;
+    im->img.format   = *format;
+    im->img.width    = (unsigned int)width;
+    im->img.height   = (unsigned int)height;
+    im->img.data_size = (unsigned int)bytes;
+    im->img.num_planes = 2;
+    im->img.pitches[0] = (unsigned int)w;
+    im->img.pitches[1] = (unsigned int)w;
+    im->img.offsets[0] = 0;
+    im->img.offsets[1] = (unsigned int)((size_t)w * (size_t)height);
+    *image = im->img;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_DeriveImage(VADriverContextP ctx, VASurfaceID sid,
+                                VAImage *image)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_surface *s = surf_get(d, sid);
+    if (!s || !image) return VA_STATUS_ERROR_INVALID_SURFACE;
+
+    int iid = id_alloc_img(d);
+    if (!iid) return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+    int bid = id_alloc_buf(d);
+    if (!bid) { d->img[iid - 1].used = 0; return VA_STATUS_ERROR_MAX_NUM_EXCEEDED; }
+
+    /* The derived image ALIASES the surface memory: vaMapBuffer on it must
+     * hand back the pixels with no copy and no second buffer to keep in sync.
+     * That is why tva_va_buffer has an aliases_surface flag. */
+    struct tva_va_buffer *b = &d->buf[bid - 1];
+    b->type = VAImageBufferType;
+    b->size = s->bytes;
+    b->num_elements = 1;
+    b->data = s->mem;
+    b->aliases_surface = 1;
+    b->surface = sid;
+
+    struct tva_va_image *im = &d->img[iid - 1];
+    memset(&im->img, 0, sizeof(im->img));
+    im->img.image_id   = (VAImageID)iid;
+    im->img.buf        = (VABufferID)bid;
+    im->img.format.fourcc = VA_FOURCC_NV12;
+    im->img.format.byte_order = VA_LSB_FIRST;
+    im->img.format.bits_per_pixel = 12;
+    im->img.width      = (unsigned int)s->width;
+    im->img.height     = (unsigned int)s->height;
+    im->img.data_size  = (unsigned int)s->bytes;
+    im->img.num_planes = 2;
+    im->img.pitches[0] = (unsigned int)s->stride;
+    im->img.pitches[1] = (unsigned int)s->stride;
+    im->img.offsets[0] = 0;
+    im->img.offsets[1] = (unsigned int)((size_t)s->stride * (size_t)s->height);
+    im->surface = sid;
+    *image = im->img;
+    DBG("DeriveImage surface=%u -> image=%u buf=%u (aliases surface memory)",
+        sid, im->img.image_id, im->img.buf);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_DestroyImage(VADriverContextP ctx, VAImageID id)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_image *im = img_get(d, id);
+    if (!im) return VA_STATUS_ERROR_INVALID_IMAGE;
+    struct tva_va_buffer *b = buf_get(d, im->img.buf);
+    if (b) {
+        if (!b->aliases_surface) free(b->data);
+        memset(b, 0, sizeof(*b));
+    }
+    memset(im, 0, sizeof(*im));
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_GetImage(VADriverContextP ctx, VASurfaceID sid,
+                             int x, int y, unsigned int w, unsigned int h,
+                             VAImageID image_id)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_surface *s = surf_get(d, sid);
+    if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
+    struct tva_va_image *im = img_get(d, image_id);
+    if (!im) return VA_STATUS_ERROR_INVALID_IMAGE;
+    struct tva_va_buffer *b = buf_get(d, im->img.buf);
+    if (!b) return VA_STATUS_ERROR_INVALID_BUFFER;
+
+    if (x || y || (int)w > s->width || (int)h > s->height)
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    memcpy(b->data, s->mem, b->size < s->bytes ? b->size : s->bytes);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_PutImage(VADriverContextP ctx, VASurfaceID sid,
+                             VAImageID iid, int sx, int sy,
+                             unsigned int sw, unsigned int sh,
+                             int dx, int dy,
+                             unsigned int dw, unsigned int dh)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_surface *s = surf_get(d, sid);
+    struct tva_va_image *im = img_get(d, iid);
+    if (!s || !im) return VA_STATUS_ERROR_INVALID_SURFACE;
+    struct tva_va_buffer *b = buf_get(d, im->img.buf);
+    if (!b) return VA_STATUS_ERROR_INVALID_BUFFER;
+    if (dx < 0 || dy < 0 || sx < 0 || sy < 0)
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+    /* Straight row copy, no scaling: this path exists so an encoder input can
+     * be uploaded, and scaling belongs in a VPP entry point we do not
+     * advertise.  Take the smaller of the source and destination extents so a
+     * mismatched request cannot run off either buffer. */
+    int rows = (int)(sh ? sh : dh);
+    int cols = (int)(sw ? sw : dw);
+    if (rows > (int)dh) rows = (int)dh;
+    if (cols > (int)dw) cols = (int)dw;
+    if (dy + rows > s->height) rows = s->height - dy;
+    if (dx + cols > s->width)  cols = s->width - dx;
+    if (rows <= 0 || cols <= 0) return VA_STATUS_SUCCESS;
+
+    for (int r = 0; r < rows; r++)
+        memcpy(s->mem + (size_t)(dy + r) * (size_t)s->stride + (size_t)dx,
+               (uint8_t *)b->data
+                   + (size_t)(sy + r) * im->img.pitches[0] + (size_t)sx,
+               (size_t)cols);
+    for (int r = 0; r < rows / 2; r++)
+        memcpy(s->mem + (size_t)s->stride * (size_t)s->height
+                        + (size_t)(dy / 2 + r) * (size_t)s->stride + (size_t)dx,
+               (uint8_t *)b->data + im->img.offsets[1]
+                        + (size_t)(sy / 2 + r) * im->img.pitches[1] + (size_t)sx,
+               (size_t)cols);
+    return VA_STATUS_SUCCESS;
+}
+
+/* --------------------------------------------------------------- decode */
+static VAStatus tva_BeginPicture(VADriverContextP ctx, VAContextID id,
+                                 VASurfaceID target)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_context *c = ctx_get(d, id);
+    if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
+    if (!surf_get(d, target)) return VA_STATUS_ERROR_INVALID_SURFACE;
+    c->target = target;
+    c->have_target = 1;
+    c->bs_len = 0;
+    c->failed = 0;
+    struct tva_va_surface *s = surf_get(d, target);
+    s->status = VASurfaceRendering;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_RenderPicture(VADriverContextP ctx, VAContextID id,
+                                  VABufferID *buffers, int num)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_context *c = ctx_get(d, id);
+    if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
+
+    for (int i = 0; i < num; i++) {
+        struct tva_va_buffer *b = buf_get(d, buffers[i]);
+        if (!b) return VA_STATUS_ERROR_INVALID_BUFFER;
+
+        DBG("RenderPicture buf[%d] type=%d size=%zu first=%02x%02x%02x%02x",
+            i, (int)b->type, b->size,
+            b->size > 0 ? ((uint8_t *)b->data)[0] : 0,
+            b->size > 1 ? ((uint8_t *)b->data)[1] : 0,
+            b->size > 2 ? ((uint8_t *)b->data)[2] : 0,
+            b->size > 3 ? ((uint8_t *)b->data)[3] : 0);
+
+        if (c->entry == VAEntrypointEncSlice) {
+            /* Encoder parameter buffers describe the picture; they are not
+             * bitstream and must never be accumulated as if they were. */
+            if (b->type == VAEncSequenceParameterBufferType)
+                enc_read_seq(c, b->data, b->size);
+            else if (b->type == VAEncPictureParameterBufferType)
+                enc_read_pic(c, b->data, b->size);
+            continue;
+        }
+
+        switch (b->type) {
+        case VASliceDataBufferType:
+        case VAEncCodedBufferType: {
+            /* Only slice DATA is bitstream.  Slice PARAMETER buffers describe
+             * the slices but carry no codec bytes; feeding them to MediaCodec
+             * would corrupt the stream. */
+            if (c->bs_len + b->size > c->bs_cap) {
+                size_t cap = c->bs_cap ? c->bs_cap : 65536;
+                while (cap < c->bs_len + b->size) cap *= 2;
+                if (cap > TVA_VA_MAX_NAL) cap = TVA_VA_MAX_NAL;
+                if (cap < c->bs_len + b->size) return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+                uint8_t *nb = realloc(c->bs, cap);
+                if (!nb) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+                c->bs = nb;
+                c->bs_cap = cap;
+            }
+            memcpy(c->bs + c->bs_len, b->data, b->size);
+            c->bs_len += b->size;
+            break;
+        }
+        default:
+            break;      /* parameters, IQ matrices, ... : nothing to forward */
+        }
+    }
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_context *c = ctx_get(d, id);
+    if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
+    if (!c->have_target) return VA_STATUS_ERROR_INVALID_SURFACE;
+
+    if (c->entry == VAEntrypointEncSlice)
+        return enc_end_picture(d, c);
+
+    if (!link_require(d, TVA_VA_DECODE)) {
+        /* No daemon: fail the picture loudly.  Returning success here would
+         * hand the application a surface full of zeros and no error, which is
+         * the exact silent-failure shape this project keeps refusing to
+         * produce. */
+        struct tva_va_surface *s = surf_get(d, c->target);
+        if (s) s->status = VASurfaceSkipped;
+        c->failed = 1;
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+
+    /* Declare the picture size before the first unit.  Without this the
+     * daemon configures MediaCodec for a guessed 1080p and any stream taller
+     * than 1088 lines decodes to zero frames and no error. */
+    if (!c->dec_cfg_sent) {
+        if (dec_submit_cfg(d, c) < 0) {
+            struct tva_va_surface *s = surf_get(d, c->target);
+            if (s) s->status = VASurfaceSkipped;
+            c->failed = 1;
+            return VA_STATUS_ERROR_OPERATION_FAILED;
+        }
+        c->dec_cfg_sent = 1;
+    }
+
+    if (submit_picture(d, c) < 0) {
+        struct tva_va_surface *s = surf_get(d, c->target);
+        if (s) s->status = VASurfaceSkipped;
+        c->failed = 1;
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+    c->n_submitted++;
+    c->have_target = 0;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_SyncSurface(VADriverContextP ctx, VASurfaceID sid)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_surface *s = surf_get(d, sid);
+    if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
+
+    if (s->enc_pending) {
+        int ehit = 0;
+        (void)drain_once(d, 1, s->enc_coded, &ehit, 2000);
+        if (!ehit)
+            (void)drain_once(d, 1, s->enc_coded, &ehit, 8000);
+        if (!ehit) {
+            DBG("SyncSurface(%u): no bitstream arrived for coded buffer %u",
+                sid, s->enc_coded);
+            return VA_STATUS_ERROR_OPERATION_FAILED;
+        }
+        s->enc_pending = 0;
+        s->status = VASurfaceReady;
+        return VA_STATUS_SUCCESS;
+    }
+
+    int hit = 0;
+    (void)drain_once(d, 0, sid, &hit, 2000);
+    if (!hit) {
+        /* Either the decoder is still working or it produced nothing for this
+         * picture.  Ask again once with a longer budget before declaring
+         * failure: a 4K keyframe on a busy device can exceed 2 s. */
+        (void)drain_once(d, 0, sid, &hit, 8000);
+    }
+    if (!hit) {
+        DBG("SyncSurface(%u): no frame arrived", sid);
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_QuerySurfaceStatus(VADriverContextP ctx, VASurfaceID sid,
+                                       VASurfaceStatus *status)
+{
+    struct tva_va_driver *d = D(ctx);
+    struct tva_va_surface *s = surf_get(d, sid);
+    if (!s || !status) return VA_STATUS_ERROR_INVALID_SURFACE;
+    /* Opportunistically collect anything ready, but never block here. */
+    (void)drain_once(d, 0, sid, NULL, 0);
+    *status = s->status;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_QuerySurfaceError(VADriverContextP ctx, VASurfaceID sid,
+                                      VAStatus status, void **info)
+{
+    /* The driver ABI passes the error to report BY VALUE and asks only for the
+     * detail blob, which we have none of. */
+    (void)ctx; (void)sid; (void)status;
+    if (info) *info = NULL;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus tva_AcquireBufferHandle(VADriverContextP ctx, VABufferID id,
+                                        VABufferInfo *info)
+{
+    (void)ctx; (void)id; (void)info;
+    /* dma-buf export is not possible from here: measured on the target device,
+     * every dma_heap node write-open is denied under untrusted_app_25.  The
+     * honest answer is "unsupported", not a handle that fails later. */
+    return VA_STATUS_ERROR_UNIMPLEMENTED;
+}
+
+static VAStatus tva_ReleaseBufferHandle(VADriverContextP ctx, VABufferID id)
+{
+    (void)ctx; (void)id;
+    return VA_STATUS_ERROR_UNIMPLEMENTED;
+}
+
+static VAStatus tva_ExportSurfaceHandle(VADriverContextP ctx, VASurfaceID sid,
+                                        uint32_t mem_type, uint32_t flags,
+                                        void *descriptor)
+{
+    (void)ctx; (void)sid; (void)mem_type; (void)flags; (void)descriptor;
+    return VA_STATUS_ERROR_UNIMPLEMENTED;
+}
+
+/* ------------------------------------------------------------- init/exit */
+static VAStatus tva_InitContext(VADriverContextP ctx)
+{
+    struct tva_va_driver *d = calloc(1, sizeof(*d));
+    if (!d) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+
+    ctx->pDriverData = d;
+    ctx->version_major = VA_MAJOR_VERSION;
+    ctx->version_minor = VA_MINOR_VERSION;
+
+    /* libva allocates its internal arrays from these, so they must be true
+     * upper bounds: returning more than max_* is a protocol violation that
+     * libva cannot detect for us. */
+    ctx->max_profiles            = 32;
+    ctx->max_entrypoints         = 8;
+    ctx->max_attributes          = 16;
+    ctx->max_image_formats       = 8;
+    ctx->max_subpic_formats      = 1;
+    ctx->max_display_attributes  = 8;
+    ctx->str_vendor              = "termux-accel VAAPI bridge (MediaCodec)";
+
+    struct VADriverVTable *vt = calloc(1, sizeof(*vt));
+    if (!vt) { free(d); ctx->pDriverData = NULL; return VA_STATUS_ERROR_ALLOCATION_FAILED; }
+    /* Every hook first, then the real ones on top.  libva fails the whole
+     * driver if a single entry is NULL, and it reports them one per line, so
+     * starting from a complete table is what makes "add an implementation" a
+     * one-line change instead of a debugging session. */
+    tva_va_fill_vtable(vt);
+    vt->vaTerminate             = tva_Terminate;
+    vt->vaQueryConfigProfiles   = tva_QueryConfigProfiles;
+    vt->vaQueryConfigEntrypoints= tva_QueryConfigEntrypoints;
+    vt->vaGetConfigAttributes   = tva_GetConfigAttributes;
+    vt->vaCreateConfig          = tva_CreateConfig;
+    vt->vaDestroyConfig         = tva_DestroyConfig;
+    vt->vaQueryConfigAttributes = tva_QueryConfigAttributes;
+    vt->vaCreateSurfaces        = tva_CreateSurfaces;
+    vt->vaCreateSurfaces2       = tva_CreateSurfaces2;
+    vt->vaDestroySurfaces       = tva_DestroySurfaces;
+    vt->vaQuerySurfaceAttributes= tva_QuerySurfaceAttributes;
+    vt->vaCreateContext         = tva_CreateContext;
+    vt->vaDestroyContext        = tva_DestroyContext;
+    vt->vaCreateBuffer          = tva_CreateBuffer;
+    vt->vaBufferSetNumElements  = tva_BufferSetNumElements;
+    vt->vaBufferInfo            = tva_BufferInfo;
+    vt->vaMapBuffer2            = tva_MapBuffer2;
+    vt->vaMapBuffer             = tva_MapBuffer;
+    vt->vaUnmapBuffer           = tva_UnmapBuffer;
+    vt->vaDestroyBuffer         = tva_DestroyBuffer;
+    vt->vaQueryImageFormats     = tva_QueryImageFormats;
+    vt->vaCreateImage           = tva_CreateImage;
+    vt->vaDeriveImage           = tva_DeriveImage;
+    vt->vaDestroyImage          = tva_DestroyImage;
+    vt->vaGetImage              = tva_GetImage;
+    vt->vaPutImage              = tva_PutImage;
+    vt->vaBeginPicture          = tva_BeginPicture;
+    vt->vaRenderPicture         = tva_RenderPicture;
+    vt->vaEndPicture            = tva_EndPicture;
+    vt->vaSyncSurface           = tva_SyncSurface;
+    vt->vaQuerySurfaceStatus    = tva_QuerySurfaceStatus;
+    vt->vaQuerySurfaceError     = tva_QuerySurfaceError;
+    vt->vaAcquireBufferHandle   = tva_AcquireBufferHandle;
+    vt->vaReleaseBufferHandle   = tva_ReleaseBufferHandle;
+    vt->vaExportSurfaceHandle   = tva_ExportSurfaceHandle;
+
+    ctx->vtable = vt;
+    ctx->vtable_glx = NULL;
+    ctx->vtable_egl = NULL;
+    DBG("driver initialised (VA-API %d.%d)", VA_MAJOR_VERSION, VA_MINOR_VERSION);
+    return VA_STATUS_SUCCESS;
+}
+
+/* libva formats the symbol it looks for from its own VA_MAJOR/MINOR_VERSION
+ * ("__vaDriverInit_%d_%d"), so the exact name is a moving target across libva
+ * releases.  Export the current one plus the historical 1_0 name and the
+ * version-less fallback; all three land in the same place. */
+#define TVA_VA_EXPORT __attribute__((visibility("default")))
+
+TVA_VA_EXPORT VAStatus __vaDriverInit_1_23(VADriverContextP ctx)
+{
+    return tva_InitContext(ctx);
+}
+TVA_VA_EXPORT VAStatus __vaDriverInit_1_0(VADriverContextP ctx)
+{
+    return tva_InitContext(ctx);
+}
+TVA_VA_EXPORT VAStatus __vaDriverInit(VADriverContextP ctx)
+{
+    return tva_InitContext(ctx);
+}

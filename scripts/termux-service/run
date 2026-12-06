@@ -1,0 +1,20 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# termux-services (runit) run script for acceld.
+#
+# Install:
+#   pkg install termux-services
+#   mkdir -p $PREFIX/var/service/termux-accel/log
+#   cp scripts/termux-service/run $PREFIX/var/service/termux-accel/run
+#   ln -sf $PREFIX/share/termux-services/svlogger $PREFIX/var/service/termux-accel/log/run
+#   chmod +x $PREFIX/var/service/termux-accel/run
+#   sv-enable termux-accel
+#
+# Control:
+#   sv up termux-accel | sv down termux-accel | sv status termux-accel
+#   tail -f $PREFIX/var/log/sv/termux-accel/current
+#
+# runit requires the service to stay in the foreground and to NOT fork, which
+# is exactly how acceld is written (it only detaches when a caller uses nohup
+# on it).  stderr is merged into stdout because runit captures stdout only.
+
+exec acceld -t 2>&1
