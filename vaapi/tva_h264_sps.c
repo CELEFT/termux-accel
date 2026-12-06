@@ -63,6 +63,7 @@ static void bw_bits(struct bw *w, unsigned v, int n)
 /* Exp-Golomb, ue(v). */
 static void bw_ue(struct bw *w, unsigned v)
 {
+    if (v == 0xFFFFFFFFu) { w->over = 1; return; }   /* v + 1 would wrap */
     unsigned x = v + 1;
     int len = 0;
     for (unsigned t = x; t; t >>= 1)
@@ -75,7 +76,16 @@ static void bw_ue(struct bw *w, unsigned v)
 /* Signed Exp-Golomb, se(v). */
 static void bw_se(struct bw *w, int v)
 {
-    unsigned u = (v <= 0) ? (unsigned)(-2 * v) : (unsigned)(2 * v - 1);
+    /* Map without signed overflow: negative values would otherwise need
+     * -2 * v, which is undefined for v == INT_MIN. */
+    unsigned u;
+    if (v <= 0) {
+        if (v < -0x3FFFFFFF) { w->over = 1; return; }
+        u = (unsigned)(-2 * v);
+    } else {
+        if (v > 0x3FFFFFFF) { w->over = 1; return; }
+        u = (unsigned)(2 * v - 1);
+    }
     bw_ue(w, u);
 }
 
@@ -139,6 +149,16 @@ size_t tva_h264_build_sps_pps(const VAPictureParameterBufferH264 *pic,
                               VAProfile profile,
                               uint8_t *out, size_t cap)
 {
+    /* Contract: NULL inputs or a zero-capacity output are caller errors, and
+     * the output buffer is only written when the whole SPS+PPS pair succeeded.
+     * A partial parameter set is worse than none - a caller that trusted the
+     * length would submit it and the decoder would accept a syntax error. */
+    if (!pic || !out || cap == 0)
+        return 0;
+
+    uint8_t final[512];
+    if (cap > sizeof final)
+        cap = sizeof final;
     uint8_t rbsp[256];
     struct bw w;
     size_t total = 0, n;
@@ -218,7 +238,7 @@ size_t tva_h264_build_sps_pps(const VAPictureParameterBufferH264 *pic,
     bw_trailing(&w);
 
     if (w.over) return 0;
-    n = emit_nal(out, cap, 3, 7, rbsp, (w.bits + 7) / 8);
+    n = emit_nal(final, sizeof final, 3, 7, rbsp, (w.bits + 7) / 8);
     if (!n) return 0;
     total = n;
 
@@ -266,9 +286,13 @@ size_t tva_h264_build_sps_pps(const VAPictureParameterBufferH264 *pic,
     bw_trailing(&w);
 
     if (w.over) return 0;
-    n = emit_nal(out + total, cap - total, 3, 8, rbsp, (w.bits + 7) / 8);
+    n = emit_nal(final + total, sizeof final - total, 3, 8, rbsp, (w.bits + 7) / 8);
     if (!n) return 0;
     total += n;
 
+    if (total > cap)          /* caller's buffer is smaller than the result */
+        return 0;
+
+    memcpy(out, final, total);        /* only now is the output touched */
     return total;
 }

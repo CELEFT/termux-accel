@@ -226,6 +226,51 @@ int main(void)
     base(&p);
     check("BUFFER-TOO-SMALL", tva_h264_build_sps_pps(&p, 2, 0, VAProfileH264ConstrainedBaseline, out, 8) == 0, "");
 
+    /* Entry contract and failure atomicity: a rejected build must not leave a
+     * partial SPS/PPS behind for a caller that trusts the length. */
+    check("NULL-PIC", tva_h264_build_sps_pps(NULL, 2, 0,
+          VAProfileH264ConstrainedBaseline, out, sizeof out) == 0, "");
+    check("NULL-OUT", tva_h264_build_sps_pps(&p, 2, 0,
+          VAProfileH264ConstrainedBaseline, NULL, 64) == 0, "");
+    check("CAP-ZERO", tva_h264_build_sps_pps(&p, 2, 0,
+          VAProfileH264ConstrainedBaseline, out, 0) == 0, "");
+
+    {
+        /* Sentinel fill, then a build that must fail (invalid L0). */
+        uint8_t guard[128];
+        memset(guard, 0xA5, sizeof guard);
+        base(&p);
+        size_t r = tva_h264_build_sps_pps(&p, 32, 0,
+                       VAProfileH264ConstrainedBaseline, guard, sizeof guard);
+        int clean = (r == 0);
+        for (size_t k = 0; k < sizeof guard; k++)
+            if (guard[k] != 0xA5) clean = 0;
+        check("FAIL-ATOMIC-SENTINEL", clean,
+              r == 0 ? "buffer untouched" : "returned non-zero");
+    }
+
+    {
+        /* Exact capacity must succeed; one byte less must fail and stay clean. */
+        base(&p);
+        uint8_t probe[512];
+        size_t need = tva_h264_build_sps_pps(&p, 2, 0,
+                          VAProfileH264ConstrainedBaseline, probe, sizeof probe);
+        int exact_ok = need > 0 &&
+            tva_h264_build_sps_pps(&p, 2, 0, VAProfileH264ConstrainedBaseline,
+                                   probe, need) == need;
+        char d[64]; snprintf(d, sizeof d, "needed=%zu", need);
+        check("CAP-EXACT", exact_ok, d);
+
+        uint8_t guard[512];
+        memset(guard, 0xA5, sizeof guard);
+        size_t r = need > 0 ? tva_h264_build_sps_pps(&p, 2, 0,
+                       VAProfileH264ConstrainedBaseline, guard, need - 1) : 1;
+        int clean = (r == 0);
+        for (size_t k = 0; k < need; k++)
+            if (guard[k] != 0xA5) clean = 0;
+        check("CAP-ONE-SHORT", clean, "refused, buffer untouched");
+    }
+
     printf("\n  %s\n", fails ? "RESULT: FAIL" : "RESULT: PASS");
     return fails ? 1 : 0;
 }
