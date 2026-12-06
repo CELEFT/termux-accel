@@ -616,6 +616,19 @@ static int mc_execute(void *ctx, accel_task_t *t)
             t->flags |= ACCEL_TF_ACCEPTED;
             return 0;
         }
+
+        /* Everything below this point is CODEC DATA.  The 32-byte transport
+         * header must not reach the decoder.
+         *
+         * H.264 and HEVC tolerate it: an Annex-B decoder resyncs on the next
+         * start code, so a few junk bytes in front cost nothing and the bug
+         * stayed invisible through every H.264 test.  AV1, VP8 and VP9 have no
+         * start codes and no resync - the leading 32 bytes corrupt the first
+         * OBU and the decoder produces nothing at all, with no error.
+         * Measured: the same IVF file decodes 30 frames natively when fed
+         * directly, and zero through this path. */
+        in     += sizeof(struct accel_frame_hdr);
+        in_len -= sizeof(struct accel_frame_hdr);
     }
 
     /* A codec that has not been told its MIME cannot have been configured.
