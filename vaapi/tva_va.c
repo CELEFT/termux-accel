@@ -1666,6 +1666,7 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
      * Keep this opt-in; streams which already carry parameter sets must not
      * receive a duplicate synthetic pair.
      */
+    int merged_au = 0;
     if (codec_of_profile(c->profile) == ACCEL_CODEC_H264 &&
         !c->ps_sent && c->have_pic && getenv("TVA_VA_SPS_SYNTH")) {
         uint8_t ps[512];
@@ -1685,15 +1686,68 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
             c->pic.pic_fields.bits.entropy_coding_mode_flag);
         size_t n = tva_h264_build_sps_pps(&c->pic, c->profile, ps, sizeof(ps));
         if (n > 0) {
-            /* The backend classifies this submission by its first NAL and
-             * accumulates the SPS/PPS blob as codec-specific data. */
-            if (submit_unit(d, ps, n, c->target, 0) < 0) {
-                c->failed = 1;
-                c->have_target = 0;
-                return VA_STATUS_ERROR_OPERATION_FAILED;
+            /* EXPERIMENT (H1): submit the parameter sets in the SAME uplink
+             * unit as the first IDR instead of as a unit of their own.
+             *
+             * Same binary for both arms - the arm is chosen by the environment
+             * so the A/B comparison changes exactly one variable.
+             *
+             * The picture is known to be IDR by its own NAL header, not
+             * assumed: nal_ref_idc != 0 and nal_unit_type == 5.  If it is not
+             * IDR this arm does nothing and the normal path runs. */
+            int merge = getenv("TVA_VA_AU_MERGE") != NULL;
+            const uint8_t *b0 = c->bs;
+            size_t bn = c->bs_len;
+            size_t sp = bn ? find_start_code(b0, bn, 0) : (size_t)-1;
+            size_t hoff = (sp == (size_t)-1) ? 0
+                        : sp + ((b0[sp + 2] == 1) ? 3 : 4);
+            int is_idr = bn && hoff < bn &&
+                         ((b0[hoff] >> 5) & 3) != 0 &&
+                         (b0[hoff] & 0x1f) == 5;
+
+            if (merge && is_idr) {
+                /* SPS+PPS already carry start codes; the slice is framed if
+                 * it arrived with one and needs 00 00 00 01 if it did not. */
+                size_t pre   = (sp == (size_t)-1) ? 4 : 0;
+                size_t total = n + pre + bn;
+                if (total < n || total > 8u * 1024u * 1024u) {
+                    DBG("merged AU refused: size %zu out of range", total);
+                } else {
+                    uint8_t *au = malloc(total);
+                    if (!au) {
+                        DBG("merged AU refused: allocation of %zu failed", total);
+                    } else {
+                        size_t o = 0;
+                        memcpy(au, ps, n); o = n;
+                        if (pre) { au[o++] = 0; au[o++] = 0;
+                                   au[o++] = 0; au[o++] = 1; }
+                        memcpy(au + o, b0, bn); o += bn;
+                        DBG("merged AU: sps+pps=%zu slice=%zu total=%zu idr=1", n, bn, o);
+                        if (submit_unit(d, au, o, c->target, 0) < 0) {
+                            free(au);
+                            c->failed = 1;
+                            c->have_target = 0;
+                            return VA_STATUS_ERROR_OPERATION_FAILED;
+                        }
+                        free(au);
+                        merged_au = 1;
+                        c->ps_sent = 1;
+                        DBG("merged SPS+PPS with first IDR into one unit");
+                    }
+                }
             }
-            c->ps_sent = 1;
-            DBG("synthesised SPS+PPS (%zu bytes) after DECCFG", n);
+
+            if (!merged_au) {
+                /* The backend classifies this submission by its first NAL and
+                 * accumulates the SPS/PPS blob as codec-specific data. */
+                if (submit_unit(d, ps, n, c->target, 0) < 0) {
+                    c->failed = 1;
+                    c->have_target = 0;
+                    return VA_STATUS_ERROR_OPERATION_FAILED;
+                }
+                c->ps_sent = 1;
+                DBG("synthesised SPS+PPS (%zu bytes) after DECCFG", n);
+            }
         } else {
             /* A failed build is not a successful parameter-set submission. */
             DBG("could not synthesise SPS/PPS for H.264 profile %d",
@@ -1701,7 +1755,7 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
         }
     }
 
-    if (submit_picture(d, c) < 0) {
+    if (!merged_au && submit_picture(d, c) < 0) {
         struct tva_va_surface *s = surf_get(d, c->target);
         if (s) s->status = VASurfaceSkipped;
         c->failed = 1;
