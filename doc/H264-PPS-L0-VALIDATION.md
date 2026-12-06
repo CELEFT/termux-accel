@@ -105,3 +105,77 @@ ffmpeg -init_hw_device vaapi=va::0 -hwaccel vaapi -hwaccel_device va \
 TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/g0.bin ...
 # → stored=3
 ```
+
+---
+
+# 第六轮：构造器严格化、路径优先级、自动回归（2026-12-06 16:03）
+
+## 修复的缺陷
+
+### C3 原始参数集路径被合成路径的检查拦死（上一轮引入的回归）
+
+`tva_EndPicture()` 中 `l0` 的 fail-closed 检查位于 `n_file` 分支**之前**，
+于是设置了 `TVA_VA_PS_FILE` 的会话也会被「l0 = 0 → 拒绝」拦下，
+把唯一能 90/90 的路径破坏了。
+
+修复：路径选择先行。`n_file` 非零时直接使用原始参数集，
+**完全跳过合成路径的 L0/L1 检查**，并打日志
+`using stream parameter sets (N bytes); synthetic checks skipped`。
+
+### B1 静默补零已删除
+
+构造器中的
+
+```c
+if (num_ref_l0_default_minus1 < 0) num_ref_l0_default_minus1 = 0;
+if (num_ref_l1_default_minus1 < 0) num_ref_l1_default_minus1 = 0;
+```
+
+已替换为范围校验 + `return 0`。同时校验 `pic_init_qp_minus26`（-26..25）、
+`pic_init_qs_minus26`（-26..25）、`chroma_qp_index_offset`（-12..12）、
+`weighted_bipred_idc`（0..2）、L0/L1（0..31）。
+
+### C2 环境变量严格解析
+
+`TVA_VA_PS_L0` 由 `atoi` 改为 `strtol` + `errno` + 尾部字符检查 + 范围检查；
+空字符串视为未设置；非法输入打 `H264_PPS_REBUILD_REFUSED: reason=bad_override`。
+
+### 驱动侧的 builder 失败处理
+
+`n == 0` 一律拒绝并打 `reason=builder_rejected path=<original|synthetic>`，
+不再继续提交 CSD。
+
+## 运行时验证（四条路径）
+
+| 路径 | exit | stored | 日志 |
+|---|---|---|---|
+| 原始参数集，无 L0 覆盖 | 0 | **90** | `using stream parameter sets (38 bytes); synthetic checks skipped` |
+| 合成，无覆盖 | 251 | 0 | `H264_PPS_REBUILD_REFUSED: reason=l0_default_unavailable` |
+| 合成，`TVA_VA_PS_L0=2` | 0 | **90** | — |
+| 合成，`TVA_VA_PS_L0=abc` | 69 | 0 | `reason=bad_override` |
+
+## 自动化测试
+
+新增 `vaapi/tva_h264_pps_test.c`，入口 `make -C vaapi test-pps`：
+
+```
+PPS-BASELINE   PASS  68cb83cb20     ← 逐字节，期望值来自码流，非硬编码
+PPS-L0-0       PASS
+PPS-INVALID-L0-NEG  PASS
+PPS-INVALID-L0-HIGH PASS
+PPS-INVALID-L1-NEG  PASS
+PPS-INVALID-QP      PASS
+PPS-INVALID-CHROMA  PASS
+PPS-BUFFER-SMALL    PASS
+RESULT: PASS
+```
+
+## 尚未完成
+
+| 项 | 状态 |
+|---|---|
+| L0/L1 来源枚举与 `l0_source` 字段 | **NOT IMPLEMENTED**（当前只有值 + 日志，无结构化的 source 追踪） |
+| slice header parser | **NOT IMPLEMENTED** |
+| PPS round-trip 解析测试 | **NOT IMPLEMENTED** |
+| `make check` 聚合入口 | **NOT IMPLEMENTED**（只加了 `make -C vaapi test-pps`） |
+| 真机 7 项回归 | 见下 |

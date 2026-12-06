@@ -1757,11 +1757,31 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
          * So: use a non-zero reported value; otherwise refuse rather than
          * fabricate.  An explicit TVA_VA_PS_L0 overrides for controlled use
          * (and for streams whose real default genuinely is zero). */
+        size_t n = 0;
+        /* C3: the stream's own parameter sets win outright.  They are not
+         * synthesised, so the synthetic-path checks below must not apply to
+         * them - gating them broke the only path that decodes 90/90. */
+        if (n_file) {
+            n = n_file;
+            DBG("using stream parameter sets (%zu bytes); synthetic checks skipped",
+                n);
+        } else {
         int l0 = c->have_slice ? (int)c->slice.num_ref_idx_l0_active_minus1 : -1;
         int l1 = c->have_slice ? (int)c->slice.num_ref_idx_l1_active_minus1 : -1;
         const char *ovr = getenv("TVA_VA_PS_L0");
-        if (ovr) {
-            l0 = atoi(ovr);
+        if (ovr && ovr[0]) {
+            char *end = NULL;
+            errno = 0;
+            long v = strtol(ovr, &end, 10);
+            if (errno || !end || *end != '\0' || v < 0 || v > 31) {
+                DBG("H264_PPS_REBUILD_REFUSED: reason=bad_override value=[%s]", ovr);
+                c->failed = 1;
+                c->have_target = 0;
+                return VA_STATUS_ERROR_OPERATION_FAILED;
+            }
+            l0 = (int)v;
+        }
+        if (ovr && ovr[0]) {
             if (l0 < 0 || l0 > 31) {
                 DBG("H264_PPS_REBUILD_REFUSED: reason=bad_override value=%d", l0);
                 c->failed = 1;
@@ -1783,10 +1803,23 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
             c->have_target = 0;
             return VA_STATUS_ERROR_OPERATION_FAILED;
         }
-        if (l1 < 0) l1 = 0;
+        if (l1 < 0 || l1 > 31) {
+            DBG("H264_PPS_REBUILD_REFUSED: reason=l1_default_unavailable "
+                "reported=%d pps_id=0 source=vaapi_slice", l1);
+            c->failed = 1;
+            c->have_target = 0;
+            return VA_STATUS_ERROR_OPERATION_FAILED;
+        }
 
-        size_t n = n_file ? n_file : tva_h264_build_sps_pps(&c->pic, l0, l1,
-                                          c->profile, ps, sizeof(ps));
+        n = tva_h264_build_sps_pps(&c->pic, l0, l1, c->profile, ps, sizeof(ps));
+        }   /* end synthetic path */
+        if (n == 0) {
+            DBG("H264_PPS_REBUILD_REFUSED: reason=builder_rejected path=%s",
+                n_file ? "original" : "synthetic");
+            c->failed = 1;
+            c->have_target = 0;
+            return VA_STATUS_ERROR_OPERATION_FAILED;
+        }
         if (n > 0) {
             /* EXPERIMENT (H1): submit the parameter sets in the SAME uplink
              * unit as the first IDR instead of as a unit of their own.

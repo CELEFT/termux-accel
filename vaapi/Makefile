@@ -69,3 +69,10 @@ smoke: $(SMOKE) $(ENCSMOKE)
 
 clean:
 	rm -rf $(OBJ) $(TARGET) $(SMOKE) $(ENCSMOKE)
+
+# Exact-byte PPS tests.  The expected bytes come from the stream, never from
+# the builder: it must derive them from the input fields alone.
+test-pps: all
+	$(CC) $(CFLAGS) -o $(OBJ)/tva_h264_pps_test tva_h264_pps_test.c $(OBJ)/tva_h264_sps.o $(LIBS)
+	$(OBJ)/tva_h264_pps_test
+.PHONY: test-pps

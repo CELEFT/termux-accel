@@ -238,8 +238,21 @@ size_t tva_h264_build_sps_pps(const VAPictureParameterBufferH264 *pic,
      * l0_default=2, pic_init_qp=-3, chroma_qp_offset=-2, while a zero-default
      * PPS let software decode limp through with "negative number of zero
      * coeffs" and a hardware decoder stop after three pictures. */
-    if (num_ref_l0_default_minus1 < 0) num_ref_l0_default_minus1 = 0;
-    if (num_ref_l1_default_minus1 < 0) num_ref_l1_default_minus1 = 0;
+    /* No silent zero-fill.  An absent or out-of-range default is refused:
+     * a PPS that is syntactically valid but semantically wrong is worse than
+     * none, because the decoder accepts it and then mis-parses every P slice. */
+    if (num_ref_l0_default_minus1 < 0 || num_ref_l0_default_minus1 > 31)
+        return 0;
+    if (num_ref_l1_default_minus1 < 0 || num_ref_l1_default_minus1 > 31)
+        return 0;
+    if (pic->pic_init_qp_minus26 < -26 || pic->pic_init_qp_minus26 > 25)
+        return 0;
+    if (pic->pic_init_qs_minus26 < -26 || pic->pic_init_qs_minus26 > 25)
+        return 0;
+    if (pic->chroma_qp_index_offset < -12 || pic->chroma_qp_index_offset > 12)
+        return 0;
+    if (pic->pic_fields.bits.weighted_bipred_idc > 2)
+        return 0;
     bw_ue(&w, (unsigned)num_ref_l0_default_minus1);
     bw_ue(&w, (unsigned)num_ref_l1_default_minus1);
     bw_bit(&w, pic->pic_fields.bits.weighted_pred_flag);
