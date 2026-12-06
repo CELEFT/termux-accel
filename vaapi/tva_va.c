@@ -674,6 +674,7 @@ static int submit_picture(struct tva_va_driver *d, struct tva_va_context *c)
  * instrument does it explicitly. */
 static int dec_send_eos(struct tva_va_driver *d, struct tva_va_context *c)
 {
+    (void)c;                      /* EOS is session-wide, not per context */
     struct tva_va_link *l = link_require(d, TVA_VA_DECODE);
     if (!l)
         return -1;
