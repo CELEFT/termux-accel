@@ -58,6 +58,15 @@ MediaCodec CSD 提交时序、pipeline depth、参数集内容本身的正确性
 
 ## 1.5 参数集提取
 
+`TVA_VA_PS_FILE` 可以直接指向视频文件本身 —— 参数集通常在开头，驱动扫描到
+完整且匹配的一对即采用：
+
+```sh
+TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=testdata/h264_baseline.h264 ffmpeg ...
+```
+
+若视频文件的参数集不在读取窗口内，可以先用提取工具切出小文件：
+
 ```sh
 scripts/extract-ps.py testdata/h264_baseline.h264 /tmp/ps.bin
 TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...
@@ -75,7 +84,7 @@ TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...
 
 | 项 | 状态 |
 |---|---|
-| `TVA_VA_PS_FILE` 上限 1 MiB，超出即拒绝 | IMPLEMENTED |
+| `TVA_VA_PS_FILE` 可直接指向视频文件（扫到完整参数集即采用） | IMPLEMENTED + DEVICE TESTED |
 | 参数集提取工具 `scripts/extract-ps.py` | IMPLEMENTED + DEVICE TESTED |
 | 多 PPS：仅支持单 SPS + 单 PPS | IMPLEMENTED（自动化用例未覆盖） |
 | `have_pic` 生命周期实测 | NOT MEASURED |

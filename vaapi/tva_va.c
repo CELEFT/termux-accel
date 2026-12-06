@@ -1744,7 +1744,6 @@ static int ps_load_file(const char *path, uint8_t *out, size_t cap,
     int short_read = ferror(f);
     fclose(f);
     if (short_read) { *why = "ps_file_read_failed"; return -1; }
-    if (rn == sizeof raw) { *why = "ps_file_too_large"; return -1; }
     if (rn == 0) { *why = "ps_empty"; return -1; }
 
     const uint8_t *sps = NULL, *pps = NULL;
@@ -1788,8 +1787,19 @@ static int ps_load_file(const char *path, uint8_t *out, size_t cap,
     }
 
     (void)have_sps_id; (void)have_pps;   /* presence is tracked by the pointers */
-    if (!sps) { *why = "ps_missing_sps"; return -1; }
-    if (!pps) { *why = "ps_missing_pps"; return -1; }
+    /* A whole elementary stream is a perfectly good source - its parameter
+     * sets are simply near the front - so the size limit only applies when we
+     * did NOT find a complete, matching pair inside what we read.  Refusing a
+     * file merely because it is longer than the read buffer forced callers to
+     * cut a separate parameter-set file out of the stream first. */
+    if (!sps) {
+        *why = (rn == sizeof raw) ? "ps_file_too_large" : "ps_missing_sps";
+        return -1;
+    }
+    if (!pps) {
+        *why = (rn == sizeof raw) ? "ps_file_too_large" : "ps_missing_pps";
+        return -1;
+    }
     if (pps_ref != sps_id) { *why = "ps_sps_id_mismatch"; return -1; }
 
     /* Assemble: 4-byte start code + NAL, twice. */
