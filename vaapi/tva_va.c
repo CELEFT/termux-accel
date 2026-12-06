@@ -1634,49 +1634,69 @@ static VAStatus tva_RenderPicture(VADriverContextP ctx, VAContextID id,
 
 
 /* ---------------- H.264 parameter-set file validation ------------------- */
-/* A file that merely CONTAINS an SPS and a PPS is not a usable parameter set:
- * the PPS has to reference an SPS that is present, neither NAL may be
- * truncated, and a second, conflicting definition must not be silently
- * out-voted by whichever came first.  Everything here is bounds-checked. */
-struct ps_walk { const uint8_t *b; size_t n, pos; };
+/* What "validated" means here, exactly.
+ *
+ * A file that merely CONTAINS an SPS and a PPS is not a usable parameter set:
+ * the PPS has to reference an SPS that is present, no NAL may be cut short,
+ * and a second, conflicting definition must not be silently out-voted by
+ * whichever came first.
+ *
+ * The file is scanned as a STREAM, PS_CHUNK bytes at a time.  The rolling
+ * state keeps only the current NAL (and only its first PS_CAND_MAX bytes), so
+ * parameter sets may sit anywhere in the file and file size is not a format
+ * limit; PS_READ_LIMIT is a runaway guard only.  A NAL is complete when the
+ * next start code or EOF is seen - both are real boundaries in Annex-B - so a
+ * NAL split across two reads is never mistaken for a cut one.  A NAL still
+ * open when the read guard stops the scan is dropped unvalidated.
+ *
+ * The scan keeps going to EOF even after both parameter sets have been found:
+ * a later, conflicting definition must still be caught rather than out-voted
+ * by the first one.
+ *
+ * The checks stop at the NAL header, the emulation-prevention bytes and the
+ * leading Exp-Golomb fields:
+ *   - NAL header: forbidden_zero_bit must be 0 in every NAL the stream
+ *     declares; for types 7/8 nal_ref_idc must also be non-zero (parameter
+ *     sets are reference NALs).  A failure is ps_nal_invalid_header.
+ *   - emulation prevention: 00 00 03 is only an escape when the byte it
+ *     protects is 00..03; anything else (or a dangling 03) cannot have been
+ *     produced by an encoder and is ps_nal_invalid_epb.
+ *   - SPS: profile_idc, the constraint flags, level_idc and
+ *     seq_parameter_set_id must be readable without running past the RBSP;
+ *     PPS: pic_parameter_set_id and seq_parameter_set_id likewise.
+ * The REST of the SPS/PPS syntax is NOT parsed (dimensions, VUI, HRD, ...),
+ * so acceptance here means the bytes examined are structurally well formed,
+ * not that the parameter set is semantically correct.
+ *
+ * Everything below is bounds-checked. */
+enum {
+    PS_ERR_SYNTAX = -1,   /* field cannot be read inside the RBSP        */
+    PS_ERR_EPB    = -2,   /* emulation-prevention escaping is malformed  */
+    PS_ERR_HEADER = -3,   /* NAL header invalid for an SPS/PPS           */
+};
 
-/* *open_end is set when the NAL ran to the end of the buffer WITHOUT a
- * terminating start code, so we cannot tell whether the NAL itself ended
- * there or the read window did.  The caller must not accept such a NAL unless
- * the window is the whole file. */
-static int ps_next(struct ps_walk *w, const uint8_t **nal, size_t *len, int *open_end)
-{
-    size_t i = w->pos;
-    *open_end = 0;
-    while (i + 3 <= w->n) {
-        size_t sc = 0;
-        if (w->b[i] == 0 && w->b[i+1] == 0 && w->b[i+2] == 1) sc = 3;
-        else if (i + 4 <= w->n && w->b[i] == 0 && w->b[i+1] == 0 &&
-                 w->b[i+2] == 0 && w->b[i+3] == 1) sc = 4;
-        if (!sc) { i++; continue; }
-        size_t h = i + sc;
-        if (h >= w->n) return 0;
-        size_t e = h + 1;
-        while (e + 3 <= w->n) {
-            if (w->b[e] == 0 && w->b[e+1] == 0 &&
-                (w->b[e+2] == 1 ||
-                 (e + 4 <= w->n && w->b[e+2] == 0 && w->b[e+3] == 1)))
-                break;
-            e++;
-        }
-        if (e + 3 > w->n) { e = w->n; *open_end = 1; }
-        *nal = w->b + h; *len = e - h; w->pos = e;
-        return *len > 0;
-    }
-    return 0;
-}
+/* Bounds.  A real SPS/PPS is tens of bytes; the cap keeps the rolling state
+ * small and bounds the Exp-Golomb scratch buffer. */
+#define PS_CAND_MAX   (1u << 10)     /* bytes kept per candidate NAL      */
+#define PS_CHUNK      (64u << 10)    /* bytes read per fread()            */
+#define PS_READ_LIMIT (512ull << 20) /* total scan guard, not a format rule */
 
-/* Strip emulation prevention; returns 0 if the destination is too small. */
-static int ps_unepb(const uint8_t *in, size_t n, uint8_t *out, size_t cap, size_t *on)
+/* Strip emulation prevention.
+ * 1 = stripped into out, 0 = out is too small, PS_ERR_EPB = malformed. */
+static int ps_unepb(const uint8_t *in, size_t n, uint8_t *out, size_t cap,
+                    size_t *on)
 {
     size_t o = 0; int zeros = 0;
     for (size_t i = 0; i < n; i++) {
-        if (zeros >= 2 && in[i] == 3) { zeros = 0; continue; }
+        if (zeros >= 2 && in[i] == 3) {
+            /* 00 00 03 is legal only as an escape, and the escaped byte must
+             * itself be 00, 01, 02 or 03.  A trailing 03 with no protected
+             * byte is likewise impossible: the encoder would have written it
+             * as data, not as an escape. */
+            if (i + 1 >= n || in[i + 1] > 3) return PS_ERR_EPB;
+            zeros = 0;
+            continue;
+        }
         if (o >= cap) return 0;
         out[o++] = in[i];
         zeros = (in[i] == 0) ? zeros + 1 : 0;
@@ -1698,6 +1718,9 @@ static unsigned ps_u(struct ps_br *r, int bits)
     return v;
 }
 
+/* Exp-Golomb, with both ways of overrunning the RBSP caught: ps_u() sets err
+ * when a bit is read past the end, and the leading-zero count is capped at 31
+ * so (1u << z) can never shift out of range.  Callers must test r.err. */
 static unsigned ps_ue(struct ps_br *r)
 {
     int z = 0;
@@ -1710,28 +1733,213 @@ static unsigned ps_ue(struct ps_br *r)
     return (1u << z) - 1 + ps_u(r, z);
 }
 
+/* NAL header validity, shared by SPS and PPS.  Both are reference NALs, so
+ * nal_ref_idc == 0 is as malformed as a set forbidden_zero_bit. */
+static int ps_nal_header_ok(const uint8_t *nal, size_t len, unsigned type)
+{
+    if (len < 1) return 0;
+    if (nal[0] & 0x80) return 0;                /* forbidden_zero_bit    */
+    if (((nal[0] >> 5) & 3u) == 0) return 0;    /* SPS/PPS are references */
+    return (unsigned)(nal[0] & 0x1f) == type;
+}
+
 /* SPS: profile_idc, constraint flags, level_idc, then seq_parameter_set_id. */
 static int ps_sps_id(const uint8_t *nal, size_t len, unsigned *id)
 {
-    if (len < 4 || (nal[0] & 0x1f) != 7) return -1;
-    uint8_t rbsp[64]; size_t rn = 0;
-    if (!ps_unepb(nal + 1, len - 1, rbsp, sizeof rbsp, &rn)) return -1;
+    if (!ps_nal_header_ok(nal, len, 7)) return PS_ERR_HEADER;
+    if (len < 4) return PS_ERR_SYNTAX;
+    uint8_t rbsp[PS_CAND_MAX]; size_t rn = 0;
+    int rc = ps_unepb(nal + 1, len - 1, rbsp, sizeof rbsp, &rn);
+    if (rc == PS_ERR_EPB) return PS_ERR_EPB;
+    if (rc != 1) return PS_ERR_SYNTAX;
     struct ps_br r = { rbsp, rn, 0, 0 };
     (void)ps_u(&r, 8); (void)ps_u(&r, 8); (void)ps_u(&r, 8);
-    *id = ps_ue(&r);
-    return r.err || *id > 31 ? -1 : 0;
+    unsigned v = ps_ue(&r);
+    if (r.err || v > 31) return PS_ERR_SYNTAX;
+    *id = v;
+    return 0;
 }
 
 /* PPS: pic_parameter_set_id then seq_parameter_set_id. */
-static int ps_pps_ids(const uint8_t *nal, size_t len, unsigned *pps, unsigned *sps)
+static int ps_pps_ids(const uint8_t *nal, size_t len, unsigned *pps,
+                      unsigned *sps)
 {
-    if (len < 3 || (nal[0] & 0x1f) != 8) return -1;
-    uint8_t rbsp[64]; size_t rn = 0;
-    if (!ps_unepb(nal + 1, len - 1, rbsp, sizeof rbsp, &rn)) return -1;
+    if (!ps_nal_header_ok(nal, len, 8)) return PS_ERR_HEADER;
+    if (len < 3) return PS_ERR_SYNTAX;
+    uint8_t rbsp[PS_CAND_MAX]; size_t rn = 0;
+    int rc = ps_unepb(nal + 1, len - 1, rbsp, sizeof rbsp, &rn);
+    if (rc == PS_ERR_EPB) return PS_ERR_EPB;
+    if (rc != 1) return PS_ERR_SYNTAX;
     struct ps_br r = { rbsp, rn, 0, 0 };
-    *pps = ps_ue(&r);
-    *sps = ps_ue(&r);
-    return r.err || *pps > 255 || *sps > 31 ? -1 : 0;
+    unsigned pi = ps_ue(&r);
+    unsigned si = ps_ue(&r);
+    if (r.err || pi > 255 || si > 31) return PS_ERR_SYNTAX;
+    *pps = pi;
+    *sps = si;
+    return 0;
+}
+
+/* At most one definition of each kind is kept; this is the first one seen. */
+struct ps_def {
+    int      have;
+    uint8_t  nal[PS_CAND_MAX];
+    size_t   n;
+    unsigned id;
+};
+
+struct ps_found {
+    struct ps_def sps, pps;
+    unsigned      pps_ref;   /* seq_parameter_set_id carried by the PPS */
+    const char   *why;       /* first fatal reason, NULL while acceptable */
+};
+
+/* Duplicate means the same NAL BYTES, not the same id: two definitions that
+ * share an id but differ are a conflict, and comparing ids alone would
+ * silently pick whichever came first. */
+static int ps_take_sps(struct ps_found *f, const uint8_t *nal, size_t len)
+{
+    unsigned id = 0;
+    int rc = ps_sps_id(nal, len, &id);
+    if (rc == PS_ERR_HEADER) { f->why = "ps_nal_invalid_header"; return -1; }
+    if (rc == PS_ERR_EPB)    { f->why = "ps_nal_invalid_epb"; return -1; }
+    if (rc < 0)              { f->why = "ps_sps_parse_failed"; return -1; }
+    if (f->sps.have) {
+        if (len == f->sps.n && memcmp(nal, f->sps.nal, len) == 0)
+            return 0;                       /* exact duplicate: harmless */
+        f->why = (id == f->sps.id) ? "ps_conflicting_sps"
+                                   : "ps_multiple_sps_unsupported";
+        return -1;
+    }
+    memcpy(f->sps.nal, nal, len);
+    f->sps.n = len; f->sps.id = id; f->sps.have = 1;
+    return 0;
+}
+
+static int ps_take_pps(struct ps_found *f, const uint8_t *nal, size_t len)
+{
+    unsigned pi = 0, si = 0;
+    int rc = ps_pps_ids(nal, len, &pi, &si);
+    if (rc == PS_ERR_HEADER) { f->why = "ps_nal_invalid_header"; return -1; }
+    if (rc == PS_ERR_EPB)    { f->why = "ps_nal_invalid_epb"; return -1; }
+    if (rc < 0)              { f->why = "ps_pps_parse_failed"; return -1; }
+    if (f->pps.have) {
+        if (len == f->pps.n && memcmp(nal, f->pps.nal, len) == 0)
+            return 0;                       /* exact duplicate: harmless */
+        f->why = (pi == f->pps.id) ? "ps_conflicting_pps"
+                                   : "ps_multiple_pps_unsupported";
+        return -1;
+    }
+    /* No assumption that the first PPS has id 0: any id is accepted, and
+     * only a second, different one is refused. */
+    memcpy(f->pps.nal, nal, len);
+    f->pps.n = len; f->pps.id = pi; f->pps_ref = si; f->pps.have = 1;
+    return 0;
+}
+
+/* Streaming Annex-B walker.  It keeps a bounded amount of state:
+ *   - a run of zero bytes whose ownership is not yet known (they may be NAL
+ *     data or the first bytes of the next start code),
+ *   - the bytes of the NAL currently being read, up to PS_CAND_MAX,
+ *   - whether that NAL overflowed the cap (then only its header is known).
+ * Everything else is consumed and dropped immediately. */
+struct ps_scan {
+    struct ps_found *f;
+    int      in_nal;   /* a start code has been seen: a NAL is open */
+    size_t   zeros;    /* consecutive zero bytes not assigned yet */
+    size_t   nlen;     /* bytes in the open NAL, header included */
+    uint8_t  nal[PS_CAND_MAX];
+};
+
+static void ps_scan_put(struct ps_scan *s, uint8_t b)
+{
+    if (s->nlen < PS_CAND_MAX) s->nal[s->nlen] = b;
+    s->nlen++;
+}
+
+/* Append a run of zeros; bytes past the cap are counted, not stored. */
+static void ps_scan_zeros(struct ps_scan *s, size_t z)
+{
+    size_t room = (s->nlen < PS_CAND_MAX) ? PS_CAND_MAX - s->nlen : 0;
+    size_t take = z < room ? z : room;
+    if (take) memset(s->nal + s->nlen, 0, take);
+    s->nlen += z;
+}
+
+/* A NAL boundary was reached.  Only a complete NAL is looked at. */
+static int ps_scan_nal_done(struct ps_scan *s)
+{
+    if (s->nlen == 0) return 0;          /* empty NAL: skip, keep scanning */
+    /* forbidden_zero_bit is "shall be zero" for every NAL unit type, so a
+     * set bit is malformed syntax wherever it appears, not only on the two
+     * types this reader is looking for. */
+    if (s->nal[0] & 0x80) { s->f->why = "ps_nal_invalid_header"; return -1; }
+    unsigned type = s->nal[0] & 0x1f;
+    if (s->nlen > PS_CAND_MAX) {
+        /* Too long to keep, so it cannot be judged as a whole.  If it is
+         * shaped like a parameter set, refuse rather than validate a prefix. */
+        if (type == 7) { s->f->why = "ps_sps_parse_failed"; return -1; }
+        if (type == 8) { s->f->why = "ps_pps_parse_failed"; return -1; }
+        return 0;
+    }
+    if (type == 7) return ps_take_sps(s->f, s->nal, s->nlen);
+    if (type == 8) return ps_take_pps(s->f, s->nal, s->nlen);
+    return 0;
+}
+
+static int ps_scan_byte(struct ps_scan *s, uint8_t b)
+{
+    if (b == 0) { s->zeros++; return 0; }
+
+    if (b == 1 && s->zeros >= 2) {
+        /* Start code.  Its prefix accounts for at most three zeros
+         * (00 00 00 01); a longer zero run leaves trailing_zero_8bits on the
+         * NAL side.  This is the same split the previous window scanner
+         * used, so byte comparisons across chunks remain consistent. */
+        if (s->in_nal) {
+            ps_scan_zeros(s, s->zeros > 3 ? s->zeros - 3 : 0);
+            int rc = ps_scan_nal_done(s);
+            if (rc < 0) return rc;
+        }
+        s->zeros = 0;
+        s->in_nal = 1;
+        s->nlen = 0;                     /* the NAL starts after the prefix */
+        return 0;
+    }
+
+    if (!s->in_nal) { s->zeros = 0; return 0; }  /* junk before first start code */
+
+    if (s->zeros) { ps_scan_zeros(s, s->zeros); s->zeros = 0; }
+    ps_scan_put(s, b);
+    return 0;
+}
+
+static int ps_scan_feed(struct ps_scan *s, const uint8_t *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        int rc = ps_scan_byte(s, p[i]);
+        if (rc < 0) return rc;
+    }
+    return 0;
+}
+
+/* EOF is a real NAL terminator: there is no start code the pending zeros
+ * could belong to, so they are NAL data and the open NAL is complete. */
+static int ps_scan_finish(struct ps_scan *s)
+{
+    if (!s->in_nal) return 0;
+    ps_scan_zeros(s, s->zeros);
+    s->zeros = 0;
+    s->in_nal = 0;
+    return ps_scan_nal_done(s);
+}
+
+/* The scan stopped at the read guard, which is NOT EOF.  The open NAL has no
+ * known end, so it is dropped rather than validated on a prefix. */
+static void ps_scan_abandon(struct ps_scan *s)
+{
+    s->in_nal = 0;
+    s->zeros = 0;
+    s->nlen = 0;
 }
 
 /* Returns 0 and fills out/out_len on success; on failure *why names the reason
@@ -1744,98 +1952,75 @@ static int ps_load_file(const char *path, uint8_t *out, size_t cap,
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
 
-    static uint8_t raw[1 << 20];
-    long fsize = -1;
-    if (fseek(f, 0, SEEK_END) == 0) {
-        fsize = ftell(f);
-        if (fsize < 0 || fseek(f, 0, SEEK_SET) != 0) fsize = -1;
-    }
-    size_t rn = fread(raw, 1, sizeof raw, f);
-    int short_read = ferror(f);
-    fclose(f);
-    /* Does the window cover the whole file?  Only then is "a NAL that runs to
-     * the end of the buffer" also "a NAL that runs to the end of the file". */
-    int whole_file = (fsize >= 0 && (size_t)fsize <= rn);
-    if (short_read) { *why = "ps_file_read_failed"; return -1; }
-    if (rn == 0) { *why = "ps_empty"; return -1; }
+    uint8_t *chunk = malloc(PS_CHUNK);
+    if (!chunk) { fclose(f); *why = "ps_file_read_failed"; return -1; }
 
-    const uint8_t *sps = NULL, *pps = NULL;
-    size_t sps_n = 0, pps_n = 0;
-    unsigned sps_id = 0, have_sps_id = 0;
-    unsigned pps_ref = 0, pps_id = 0, have_pps = 0;
+    struct ps_found found;
+    struct ps_scan scan;
+    memset(&found, 0, sizeof found);
+    memset(&scan, 0, sizeof scan);
+    scan.f = &found;
 
-    struct ps_walk w = { raw, rn, 0 };
-    const uint8_t *nal = NULL; size_t len = 0;
-    int open_end = 0, truncated_tail = 0;
-    while (ps_next(&w, &nal, &len, &open_end)) {
-        unsigned t = nal[0] & 0x1f;
-        if (open_end && !whole_file) {
-            /* The window cut this NAL, so nothing beyond it is trustworthy.
-             * Stop scanning, but do NOT fail yet: the parameter sets may
-             * already have been found in front of the cut.  Whether that
-             * counts as success is decided after the loop. */
-            truncated_tail = 1;
+    unsigned long long total = 0;
+    int read_failed = 0, cut = 0;
+    for (;;) {
+        size_t got = fread(chunk, 1, PS_CHUNK, f);
+        if (got) {
+            total += got;
+            /* Short reads are normal for stdio; only EOF/error end the loop.
+             * A conflict short-circuits the scan with found.why set. */
+            if (ps_scan_feed(&scan, chunk, got) < 0) break;
+        }
+        if (got < PS_CHUNK) {
+            if (ferror(f) || (got == 0 && !feof(f))) {
+                read_failed = 1;
+                break;
+            }
+            if (feof(f)) break;
+            continue;
+        }
+        if (total >= PS_READ_LIMIT) {
+            /* Defensive guard.  If the file ends exactly here, take the EOF
+             * path; otherwise stop and let the presence checks report it. */
+            int c = fgetc(f);
+            if (c == EOF) {
+                if (ferror(f)) read_failed = 1;
+                break;
+            }
+            cut = 1;
             break;
         }
-        if (t == 7) {
-            unsigned id = 0;
-            if (ps_sps_id(nal, len, &id) < 0) { *why = "ps_sps_parse_failed"; return -1; }
-            if (sps) {
-                /* Duplicate means the same NAL bytes, not the same id: two
-                 * definitions that share an id but differ are a conflict, and
-                 * comparing ids alone would silently pick whichever came
-                 * first. */
-                if (len == sps_n && !memcmp(nal, sps, len))
-                    continue;
-                *why = (id == sps_id) ? "ps_conflicting_sps"
-                                      : "ps_multiple_sps_unsupported";
-                return -1;
-            }
-            sps = nal; sps_n = len; sps_id = id; have_sps_id = 1;
-        } else if (t == 8) {
-            unsigned pi = 0, si = 0;
-            if (ps_pps_ids(nal, len, &pi, &si) < 0) { *why = "ps_pps_parse_failed"; return -1; }
-            if (pps) {
-                if (len == pps_n && !memcmp(nal, pps, len))
-                    continue;                /* exact duplicate */
-                *why = (pi == pps_id) ? "ps_conflicting_pps"
-                                      : "ps_multiple_pps_unsupported";
-                return -1;
-            }
-            /* No assumption that the first PPS has id 0: any id is accepted,
-             * and only a second, different one is refused. */
-            pps = nal; pps_n = len; pps_ref = si; pps_id = pi; have_pps = 1;
-        }
     }
+    free(chunk);
+    fclose(f);
 
-    (void)have_sps_id; (void)have_pps;   /* presence is tracked by the pointers */
-    /* A whole elementary stream is a perfectly good source - its parameter
-     * sets are simply near the front - so the size limit only applies when we
-     * did NOT find a complete, matching pair inside what we read.  Refusing a
-     * file merely because it is longer than the read buffer forced callers to
-     * cut a separate parameter-set file out of the stream first. */
-    if (!sps) {
-        *why = truncated_tail ? "ps_nal_truncated" : "ps_missing_sps";
+    if (read_failed) { *why = "ps_file_read_failed"; return -1; }
+    if (found.why)   { *why = found.why; return -1; }
+    if (cut) ps_scan_abandon(&scan);
+    else if (ps_scan_finish(&scan) < 0) { *why = found.why; return -1; }
+    if (total == 0) { *why = "ps_empty"; return -1; }
+
+    /* Missing means "not in the whole file".  The only way to stop before the
+     * file ends is the read guard, and then a NAL on the cut cannot be
+     * trusted; ps_nal_truncated says exactly that. */
+    if (!found.sps.have) {
+        *why = cut ? "ps_nal_truncated" : "ps_missing_sps";
         return -1;
     }
-    if (!pps) {
-        *why = truncated_tail ? "ps_nal_truncated" : "ps_missing_pps";
+    if (!found.pps.have) {
+        *why = cut ? "ps_nal_truncated" : "ps_missing_pps";
         return -1;
     }
-    /* Found both in front of the cut: usable.  Note in the log that the scan
-     * only covered the prefix, so no one reads this as whole-file validation. */
-    if (truncated_tail)
-        *why = "ps_validated_prefix_only";
-    if (pps_ref != sps_id) { *why = "ps_sps_id_mismatch"; return -1; }
+    if (found.pps_ref != found.sps.id) { *why = "ps_sps_id_mismatch"; return -1; }
 
     /* Assemble: 4-byte start code + NAL, twice. */
-    size_t need = (4 + sps_n) + (4 + pps_n);
+    size_t need = (4 + found.sps.n) + (4 + found.pps.n);
     if (need > cap) { *why = "ps_output_too_small"; return -1; }
 
     memcpy(out, "\x00\x00\x00\x01", 4);
-    memcpy(out + 4, sps, sps_n);
-    memcpy(out + 4 + sps_n, "\x00\x00\x00\x01", 4);
-    memcpy(out + 8 + sps_n, pps, pps_n);
+    memcpy(out + 4, found.sps.nal, found.sps.n);
+    memcpy(out + 4 + found.sps.n, "\x00\x00\x00\x01", 4);
+    memcpy(out + 8 + found.sps.n, found.pps.nal, found.pps.n);
     *out_len = need;
     return 0;
 }
