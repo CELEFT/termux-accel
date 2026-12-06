@@ -164,3 +164,105 @@ H1 要变得可检验，必须解决「分类器把合并单元当 CSD」这一�
 - 像素有效性（本组无输出）。
 - hwdownload（依赖 B1 通过）。
 - 编码器、VP8/VP9、能力公布、`accel-client --file`（本轮范围外，NOT RUN）。
+
+---
+
+# 第二轮：H2 否决与 H1 的有效检验（2026-12-06 13:26）
+
+## 状态变化
+
+| 项 | 上一轮 | 本轮 |
+|---|---|---|
+| H1 | INCONCLUSIVE（未到达解码器） | **NOT SUPPORTED**（已到达，仍 3 帧） |
+| H2 | 未验证 | **NOT SUPPORTED**（被既有证据否决） |
+| backend 分类器 | 只看首个 NAL | 扫描全部 NAL |
+
+## H2：被既有工作路径否决
+
+H2 假设「MediaCodec 已 start 后用 `BUFFER_FLAG_CODEC_CONFIG` 提交 CSD 不被接受」。
+
+**否证**：smoke 测试走的正是这条路径，且 90/90 通过。
+
+实测（`TVA_MC_TRACE=1`，`testdata/h264_baseline.h264`，1280×720）：
+
+```
+[mc] queued seq=4 codec=0 in_len=612 ...     ← 入队 seq 从 4 开始
+入队总数: 91 · VIDEO 出帧: 90
+[mc] configure#27 caller=context_create ... started ok
+[mc] configure#28 caller=deccfg ... started ok   ← CSD 在 start 之后提交
+```
+
+seq 1–3 未出现在 queued 列表 → 它们被 `is_param_set()` 收进 CSD，
+经 `mc_submit_csd()` 以 `AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG` 在 **start 之后**提交，
+随后 90 帧全部解出。
+
+**结论：该设备接受「start 之后提交 codec-config」，H2 的前提不成立。**
+无需再做替代交付方式的 A/B —— 替代方案要解决的问题不存在。
+
+（注：这不排除 CSD 内容有别的缺陷，但「start 之后」这一时序因素已被排除。）
+
+## H1：分类器修复后可被真正检验
+
+### 修复内容
+
+`src/backend_mediacodec.c`：新增 `nal_kinds()` 遍历全部 Annex-B NAL
+（识别 3/4 字节起始码），`is_param_set()` 改为：
+
+```c
+return ps && !vcl;      /* 只有不含 VCL 的单元才是 CSD */
+```
+
+含 VCL 的混合单元走解码路径，解码器自行解析带内参数集。
+
+### A/B 结果（分类器修复后，同一二进制）
+
+| 组 | 运行 | exit | stored | VIDEO | queued | class(data) | class(csd) |
+|---|---|---|---|---|---|---|---|
+| A | A1 | 251 | 3 | 3 | 12 | 12 | 1 |
+| A | A2 | 251 | 3 | 3 | 12 | 12 | 1 |
+| B | B1 | 251 | **3** | **3** | **12** | **12** | **0** |
+| B | B2 | 251 | **3** | **3** | 10 | 10 | 0 |
+
+B 组的合并单元**确实被分类为 data 并进入解码器**（`class(csd)=0`、`queued=12`），
+这是 H1 的第一次有效检验。
+
+**结果：仍然只有 3 帧。H1 = NOT SUPPORTED。**
+
+即使 SPS+PPS+IDR 位于同一个输入 buffer，MediaCodec 依旧在输出 3 帧后停止。
+
+## 由此确立的事实
+
+1. 停滞与 **AU 打包方式无关**（打包与未打包同为 3 帧）。
+2. 停滞与 **CSD 提交时序无关**（该时序在 smoke 路径上工作正常）。
+3. 停滞发生在 **输入已被解码器接受之后** —— 12 个单元全部 `queued`，
+   解码器输出前 3 帧后不再输出，客户端同步超时。
+
+因此故障分类确定为 **B 类**，且范围已收窄到：
+**媒体解码器在这条输入上，解码到第 4 个 picture 时停止产出。**
+
+## 尚未验证的下一批假设
+
+- **H3**：ffmpeg 的 slice 数据缺少解码器所需的某个元素（例如 slice 头之后的
+  `slice_type`/`frame_num` 与 SPS 的 `log2_max_frame_num_minus4` 不匹配），
+  导致第 4 帧起解码失败且不报错。
+- **H4**：ffmpeg 每帧一次 `vaSyncSurface` 造成输入饥饿 —— 客户端阻塞等待输出，
+  而解码器需要更多输入才继续产出，形成死锁。
+  判别方法：把 driver 的同步预算临时改小（只用于实验）观察是否提交更多输入，
+  或统计「客户端阻塞期间 uplink 是否有待处理单元」。
+- **H5**：`low-latency` / `vendor.qti-ext-dec-picture-order.enable` 两个私有键在
+  ffmpeg 这类「每次一帧」的喂入节奏下改变了解码器的输出策略。
+  注意：上一轮曾用 `DMD_NO_*` 关闭它们测试 AV1 4K，**未针对本故障测试过**。
+
+## 本轮回归
+
+| 用例 | 结果 | 证据 |
+|---|---|---|
+| H.264 1280×720 | PASS | 90/90，luma 7,181,037 |
+| H.264 810×1440 | PASS | 90/90，luma 9,302,071 |
+| H.264 1282×722 | PASS | 90/90，luma 7,435,158 |
+| HEVC 2560×1440 | PASS | 30/30 |
+| HEVC 3840×2160 | PASS | 30/30 |
+| AV1 2560×1440 | PASS | 30/30 |
+| AV1 3840×2160 | PASS | 30/30 |
+
+（首轮回归曾因漏设 `TVA_VA_DEBUG=1` 得到 stored=0，那是日志未开，非回归；已重跑取真实计数。）
