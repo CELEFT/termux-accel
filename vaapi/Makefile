@@ -76,3 +76,15 @@ test-pps: all
 	$(CC) $(CFLAGS) -o $(OBJ)/tva_h264_pps_test tva_h264_pps_test.c $(OBJ)/tva_h264_sps.o $(LIBS)
 	$(OBJ)/tva_h264_pps_test
 .PHONY: test-pps
+
+# AV1 sequence header synthesizer.  Not part of $(OBJS): this round is a
+# standalone, independently verifiable module, not a driver integration.
+$(OBJ)/tva_av1_obu.o: tva_av1_obu.c tva_av1_obu.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+# The expected OBU is parsed out of the sample at run time and compared byte
+# for byte against the builder's output over the whole OBU.
+test-av1: $(OBJ)/tva_av1_obu.o
+	$(CC) $(CFLAGS) -o $(OBJ)/tva_av1_obu_test tva_av1_obu_test.c $(OBJ)/tva_av1_obu.o $(LIBS)
+	$(OBJ)/tva_av1_obu_test
+.PHONY: test-av1
