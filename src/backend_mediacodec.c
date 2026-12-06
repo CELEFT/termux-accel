@@ -468,19 +468,10 @@ static int mc_context_create(void **ctx_out, const struct accel_hello *hello)
     c->color_format = -1;
     c->declared_codec = -1;
 
-    /* Do NOT configure yet.
-     *
-     * Configuring at session start means configuring with a GUESS, and then
-     * tearing the codec down and building it again when the client declares
-     * the real size.  A decoder that is happy to be built once for 3840x2160
-     * is demonstrably not always happy to be rebuilt into it: measured, AV1
-     * 4K accepts every input unit and emits nothing, while the same file
-     * decodes in a standalone probe that configures exactly once.
-     *
-     * So the codec is built on the first unit, from whatever the client
-     * declared by then, and rebuilt only if the declaration actually changes
-     * size mid-session. */
-    (void)hello;
+    if (mc_configure(c, hello) < 0) {
+        free(c);
+        return -1;
+    }
     *ctx_out = c;
     return 0;
 }
@@ -589,15 +580,13 @@ static int mc_execute(void *ctx, accel_task_t *t)
             c->declared_h = (int)dcfg.height;
             c->declared_codec = new_codec;
             c->cfg_seen = 1;
-            if (changed) {
-                if (c->codec) {
-                    /* configure() again is not a thing: the ceiling is baked
-                     * in, so the codec is rebuilt.  stop() first - deleting a
-                     * started codec races Codec2's callback thread. */
-                    AMediaCodec_stop(c->codec);
-                    AMediaCodec_delete(c->codec);
-                    c->codec = NULL;
-                }
+            if (changed && c->codec) {
+                /* configure() again is not a thing: the ceiling is baked in,
+                 * so the codec is rebuilt.  stop() first - deleting a started
+                 * codec races Codec2's callback thread (see mc_configure). */
+                AMediaCodec_stop(c->codec);
+                AMediaCodec_delete(c->codec);
+                c->codec = NULL;
                 c->csd_len = 0;
                 c->csd_submitted = 0;
                 c->fmt_dirty = 1;
@@ -606,7 +595,7 @@ static int mc_execute(void *ctx, accel_task_t *t)
                     c->failed = 1;
                     return -1;
                 }
-                fprintf(stderr, "[mc] configured for declared %ux%u\n",
+                fprintf(stderr, "[mc] reconfigured for declared %ux%u\n",
                         c->declared_w, c->declared_h);
             }
             t->flags |= ACCEL_TF_ACCEPTED;
@@ -653,17 +642,6 @@ static int mc_execute(void *ctx, accel_task_t *t)
 
     /* A codec that has not been told its MIME cannot have been configured.
      * Sniff from the first unit and reconfigure if the guess was wrong. */
-    /* First codec data of the session: build the codec now, with the size and
-     * codec the client declared, instead of having guessed earlier. */
-    if (!c->codec) {
-        if (mc_configure(c, NULL) < 0) {
-            c->failed = 1;
-            return -1;
-        }
-        fprintf(stderr, "[mc] configured on first unit: %ux%u codec=%d\n",
-                c->w, c->h, c->codec_id);
-    }
-
     if (!c->csd_submitted && c->csd_len == 0) {
         int sniffed = sniff_codec(in, in_len);
         if (sniffed >= 0 && sniffed != c->codec_id) {
