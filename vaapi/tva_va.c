@@ -1734,6 +1734,15 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
             c->pic.picture_width_in_mbs_minus1,
             c->pic.picture_height_in_mbs_minus1,
             c->pic.pic_fields.bits.entropy_coding_mode_flag);
+        DBG("pps inputs: qp26=%d qs26=%d chroma_qp=%d second_qp=%d "
+            "l0=%d l1=%d wpred=%u wbip=%u deblock=%u",
+            c->pic.pic_init_qp_minus26, c->pic.pic_init_qs_minus26,
+            c->pic.chroma_qp_index_offset, c->pic.second_chroma_qp_index_offset,
+            c->have_slice ? c->slice.num_ref_idx_l0_active_minus1 : -1,
+            c->have_slice ? c->slice.num_ref_idx_l1_active_minus1 : -1,
+            c->pic.pic_fields.bits.weighted_pred_flag,
+            c->pic.pic_fields.bits.weighted_bipred_idc,
+            c->pic.pic_fields.bits.deblocking_filter_control_present_flag);
         size_t n = n_file ? n_file : tva_h264_build_sps_pps(&c->pic,
                                           c->have_slice ? c->slice.num_ref_idx_l0_active_minus1 : 0,
                                           c->have_slice ? c->slice.num_ref_idx_l1_active_minus1 : 0,

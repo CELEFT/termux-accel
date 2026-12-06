@@ -408,3 +408,99 @@ R3  : 67 42 00 28 d9 00 50 05 bb 01 10 00 00 03 00 10 00 00 03 03 c0 f1 83 24 80
 
 **参考**：真实 VUI 的尾部 `03 c0 f1 83 24 80` 形似 `bitstream_restriction` 段；
 `bb` 与我们的 `ba` 仅最低位不同，说明 VUI 起始标志之后立刻出现分歧。
+
+---
+
+# 第五轮：真实 VUI 解析与运行时参数（2026-12-06 15:24）
+
+## 已完成的解析（可靠结论）
+
+真实 SPS，EPB 移除后 RBSP 23 B，VUI 在 bit 63–168 结束、剩余 8 bit 为 trailing，
+**解析干净无错位**：
+
+| VUI 字段 | 真实值 |
+|---|---|
+| aspect_ratio_info_present_flag | 1 |
+| aspect_ratio_idc | 1（1:1 方形像素） |
+| overscan_info | 0 |
+| video_signal_type | 0 |
+| chroma_loc_info | 0 |
+| timing_info_present_flag | 1 |
+| num_units_in_tick | 1 |
+| time_scale | **60** |
+| fixed_frame_rate_flag | **0** |
+| nal_hrd / vcl_hrd | 0 / 0 |
+| pic_struct_present_flag | 0 |
+| bitstream_restriction_flag | 1 |
+| motion_vectors_over_pic_boundaries | 1 |
+| max_bytes_per_pic_denom | 0 |
+| max_bits_per_mb_denom | 0 |
+| log2_max_mv_length_h/v | 11 / 11 |
+| max_num_reorder_frames | 0 |
+| max_dec_frame_buffering | 3 |
+
+## VUI 逐字段正向实验：**全部 90/90，VUI 不是根因**
+
+以 Python 从零构造 SPS（非 patch 字节），逐组添加：
+
+| 变体 | VUI 内容 | stored |
+|---|---|---|
+| R0_min | 仅 timing(1/60/0) | **90** |
+| R1_ar | + aspect_ratio | **90** |
+| R7_br | + bitstream_restriction | **90** |
+| R9_ar_br | + 两者 | **90** |
+| T50_F1 | timing(1/**50**/**1**) — 与 C 合成器同值 | **90** |
+| T60_F1 / T50_F0 / T60_F0 | timing 其余组合 | **90** |
+
+**结论：VUI 的任何字段与任何取值组合都不影响本用例。** 任务书假设的
+aspect/overscan/video_signal/chroma_loc/timing/pic_struct/bitstream_restriction
+**全部排除**。HRD 在真实流中不存在（NOT APPLICABLE）。
+
+## C 合成器写出的 SPS 字节也是正确的
+
+把 `/tmp/sps4`（直接调用 `tva_h264_build_sps_pps`）生成的 SPS 通过
+`TVA_VA_PS_FILE` 喂回去：**90/90**。
+
+所以合成器的**比特级输出没有问题**。
+
+## 真正的差异在运行时参数
+
+驱动在真实 FFmpeg 会话中收到的值（新增 `pps inputs` 日志）：
+
+```
+sps inputs: profile=13 poc_type=2 log2fn=0 log2poc=12 nref=3 w_mbs=79 h_mbs=44 entropy=0
+pps inputs: qp26=-3 qs26=0 chroma_qp=-2 second_qp=-2 l0=0 l1=0 wpred=0 wbip=0 deblock=1
+```
+
+对比真实 PPS 解析结果：
+
+| 字段 | 真实 PPS | 运行时 FFmpeg 给的值 |
+|---|---|---|
+| num_ref_idx_l0_default_active_minus1 | **2** | **0** |
+| pic_init_qp_minus26 | -3 | -3 ✅ |
+| chroma_qp_index_offset | -2 | -2 ✅ |
+
+**`num_ref_idx_l0` 是唯一不吻合的字段**，且它决定 P 片参考列表长度。
+
+## 未完成：单变量验证失败
+
+试图只改 PPS 的 l0（真实 SPS + l0=0 / l0=2 两个 PPS）验证，结果：
+
+| 变体 | stored |
+|---|---|
+| l0=0 | 3 |
+| l0=2 | **0** |
+
+`l0=2` 的 PPS 字节是 `68cb831240`，而真实 PPS 是 `68cb83cb20` —— **字节不同**，
+说明本轮临时 Python PPS 构造器有 bug，该实验**无效**（INCONCLUSIVE），
+不能据此证明 l0 是根因，也不能据此否定。
+
+## 下一步（明确）
+
+1. 修正 PPS 构造器，使其对真实值（l0=2, l1=0, qp26=-3, qs26=0, cqp=-2,
+   deblock=1）产出**逐字节等于** `68cb83cb20` 的输出；在此之前任何 PPS 实验都不可信。
+2. 用该构造器做 l0=0 vs l0=2 的单变量实验。
+3. 若 l0 确为根因：`VASliceParameterBufferH264.num_ref_idx_l0_active_minus1`
+   在 ffmpeg 路径下给的是 0，而流的 PPS 默认是 2 —— **VA-API 不提供该信息**。
+   需要设计 fail-closed 策略或改用其他来源（例如从 slice 头的
+   `num_ref_idx_active_override_flag` 推断）。
