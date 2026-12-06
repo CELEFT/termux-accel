@@ -1630,34 +1630,6 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
         return VA_STATUS_ERROR_OPERATION_FAILED;
     }
 
-    /* Speak the parameter sets ffmpeg never forwarded.
-     *
-     * OFF BY DEFAULT: the generated SPS does not parse yet (ffprobe reports
-     * width=0/height=0 on the 22-byte pair), so enabling it would hand
-     * MediaCodec a parameter set that contradicts the slices and break the
-     * decode path that currently works.  Opt in with TVA_VA_SPS_SYNTH=1 while
-     * working on it. */
-    if (!c->ps_sent && c->have_pic && getenv("TVA_VA_SPS_SYNTH")) {
-        uint8_t ps[512];
-        size_t n = tva_h264_build_sps_pps(&c->pic, c->profile, ps, sizeof(ps));
-        if (n > 0) {
-            /* One unit is correct here: the backend classifies a submission by
-             * its FIRST NAL, sees SPS, and appends the whole blob to the
-             * codec-specific data - which is exactly the Annex-B CSD
-             * MediaCodec wants. */
-            if (submit_unit(d, ps, n, c->target, 0) < 0) {
-                c->failed = 1;
-                c->have_target = 0;
-                return VA_STATUS_ERROR_OPERATION_FAILED;
-            }
-            DBG("synthesised SPS+PPS (%zu bytes) from the picture parameters", n);
-        } else {
-            DBG("could not synthesise SPS/PPS for profile %d - stream will have "
-                "no parameter sets", (int)c->profile);
-        }
-        c->ps_sent = 1;
-    }
-
     if (c->bs_len == 0) {
         /* No slice data: this is a flush, not a picture. */
         if (!c->eos_sent) {
@@ -1683,6 +1655,36 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
             return VA_STATUS_ERROR_OPERATION_FAILED;
         }
         c->dec_cfg_sent = 1;
+    }
+
+    /*
+     * FFmpeg's VA-API path supplies H.264 picture/slice data but does not
+     * forward SPS/PPS as bitstream buffers.  Submit the optional synthetic
+     * parameter sets only AFTER DECCFG: the daemon recreates MediaCodec while
+     * processing DECCFG and clears any previously accumulated CSD.
+     *
+     * Keep this opt-in; streams which already carry parameter sets must not
+     * receive a duplicate synthetic pair.
+     */
+    if (codec_of_profile(c->profile) == ACCEL_CODEC_H264 &&
+        !c->ps_sent && c->have_pic && getenv("TVA_VA_SPS_SYNTH")) {
+        uint8_t ps[512];
+        size_t n = tva_h264_build_sps_pps(&c->pic, c->profile, ps, sizeof(ps));
+        if (n > 0) {
+            /* The backend classifies this submission by its first NAL and
+             * accumulates the SPS/PPS blob as codec-specific data. */
+            if (submit_unit(d, ps, n, c->target, 0) < 0) {
+                c->failed = 1;
+                c->have_target = 0;
+                return VA_STATUS_ERROR_OPERATION_FAILED;
+            }
+            c->ps_sent = 1;
+            DBG("synthesised SPS+PPS (%zu bytes) after DECCFG", n);
+        } else {
+            /* A failed build is not a successful parameter-set submission. */
+            DBG("could not synthesise SPS/PPS for H.264 profile %d",
+                (int)c->profile);
+        }
     }
 
     if (submit_picture(d, c) < 0) {
