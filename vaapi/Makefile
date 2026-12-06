@@ -88,3 +88,15 @@ test-av1: $(OBJ)/tva_av1_obu.o
 	$(CC) $(CFLAGS) -o $(OBJ)/tva_av1_obu_test tva_av1_obu_test.c $(OBJ)/tva_av1_obu.o $(LIBS)
 	$(OBJ)/tva_av1_obu_test
 .PHONY: test-av1
+
+# HEVC VPS/SPS/PPS synthesiser.  Not part of $(OBJS): this round is a
+# standalone, independently verifiable module, not a driver integration.
+$(OBJ)/tva_hevc_ps.o: tva_hevc_ps.c tva_hevc_ps.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+# The expected VPS, SPS and PPS are parsed out of the sample at run time and
+# compared byte for byte, emulation prevention bytes included.
+test-hevc: $(OBJ)/tva_hevc_ps.o
+	$(CC) $(CFLAGS) -o $(OBJ)/tva_hevc_ps_test tva_hevc_ps_test.c $(OBJ)/tva_hevc_ps.o $(LIBS)
+	$(OBJ)/tva_hevc_ps_test
+.PHONY: test-hevc
