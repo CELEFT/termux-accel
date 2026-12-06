@@ -81,8 +81,6 @@ MediaCodec CSD 提交时序、pipeline depth、参数集内容本身的正确性
 
 ---
 
-# termux-accel 使用方法
-
 > 原文件：`doc/USAGE.md`
 
 ## termux-accel 使用方法
@@ -707,8 +705,6 @@ TERMUX_ACCEL_VDEC_BACKEND=vdec.mediacodec acceld -v -t
 
 ---
 
-# VA-API 桥（容器侧）
-
 > 原文件：`doc/VAAPI.md`
 
 ## VA-API 桥（容器侧）
@@ -872,8 +868,6 @@ DISPLAY=:0 LIBVA_DRIVERS_PATH=$PWD/vaapi LIBVA_DRIVER_NAME=tva \
    看到「上行满」，实测表现为会话在**恰好一个环深（8 条）**后停住。
 
 ---
-
-# H.264 PPS L0 默认值验证报告
 
 > 原文件：`doc/H264-PPS-L0-VALIDATION.md`
 
@@ -1117,8 +1111,6 @@ PPS-L0-2-FIELD         PASS  l0 reads back 2
 
 ---
 
-# 交给外部模型的任务简报（H.264 PPS 收尾）
-
 > 原文件：`doc/NEXT-ROUND-BRIEF.md`
 
 ## 交给外部模型的任务简报（H.264 PPS 收尾）
@@ -1277,8 +1269,6 @@ git diff --check && git status --short && git diff --stat
 每项独立提交；不要为了产出功能 commit 而修改未验证的代码。
 
 ---
-
-# termux-accel 未完成、欠缺与待修改项汇总
 
 > 原文件：`doc/REMAINING-WORK.md`
 
@@ -1588,8 +1578,6 @@ TMOE Debian PRoot / NDK r30 (30.0.16248370) API 36 / libva 1.23 / `untrusted_app
 
 ---
 
-# termux-accel 未解决问题清单
-
 > 原文件：`doc/OPEN-ISSUES.md`
 
 ## termux-accel 未解决问题清单
@@ -1844,8 +1832,6 @@ daemon 日志里的 `[mc] configure#N caller=...` 是判断「是否发生了多
 
 ---
 
-# FFmpeg vaSyncSurface 第 4 帧超时：故障定位报告
-
 > 原文件：`doc/DIAG-FFMPEG-STALL.md`
 
 ## FFmpeg vaSyncSurface 第 4 帧超时：故障定位报告
@@ -1965,8 +1951,6 @@ daemon 日志里的 `[mc] configure#N caller=...` 是判断「是否发生了多
 未改变任何调度、ring、MediaCodec 输入输出行为。
 
 ---
-
-# B1：H.264 合成 SPS/PPS 与首个 IDR 合并提交 —— A/B 实验结果
 
 > 原文件：`doc/B1-H264-AU-EXPERIMENT.md`
 
@@ -2479,8 +2463,6 @@ pps inputs: qp26=-3 qs26=0 chroma_qp=-2 second_qp=-2 l0=0 l1=0 wpred=0 wbip=0 de
 
 ---
 
-# P0 验收报告：H.264 SPS/PPS 与 DECCFG 提交顺序
-
 > 原文件：`doc/ACCEPT-P0.md`
 
 ## P0 验收报告：H.264 SPS/PPS 与 DECCFG 提交顺序
@@ -2626,8 +2608,6 @@ ffmpeg 是提交 1 帧就同步 1 帧。
 - 在 §6 的假设被证实之前，**不宣称 ffmpeg 路径已完成**。
 
 ---
-
-# AV1 4K fails to decode through a VA-API → MediaCodec bridge (2K works, device supports 4K)
 
 > 原文件：`doc/AV1-4K-ISSUE.md`
 
@@ -3050,8 +3030,6 @@ VCL units:
 AV1 2K improved as well: A3 stopped splitting its OBUs.
 
 ---
-
-# 现状审查报告（阶段 A）
 
 > 原文件：`doc/REVIEW-2026-12-06.md`
 
