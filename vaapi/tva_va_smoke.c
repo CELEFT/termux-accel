@@ -307,7 +307,9 @@ int main(int argc, char **argv)
     printf("result     %s (%lu/%lu pictures synced, %d frame(s) read)\n",
            ok ? "PASS" : "FAIL", sync_ok, vcl, frames_read);
     if (sync_fail)
-        printf("           %lu tail picture(s) not flushed: no EOS is sent yet\n",
+        printf("           %lu tail picture(s) unflushed.  The driver DID send EOS;\n"
+               "           if this repeats, the daemon is an older build that does\n"
+               "           not handle ACCEL_KIND_EOS yet - restart it.\n",
                sync_fail);
     if (!ok && frames_read == 0)
         printf("           no pixels came back.  With the null backend that is\n"
