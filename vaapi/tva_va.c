@@ -153,6 +153,8 @@ struct tva_va_context {
      * rebuilds SPS/PPS from this buffer on the first picture. */
     VAPictureParameterBufferH264 pic;
     int          have_pic;
+    VASliceParameterBufferH264   slice;
+    int          have_slice;
     int          ps_sent;
 
     /* ---- encoder state (entry == VAEntrypointEncSlice) ------------------ */
@@ -550,6 +552,8 @@ static uint32_t codec_of_profile(VAProfile p);
 /* tva_h264_sps.c: rebuild an Annex-B SPS+PPS pair from the picture parameters.
  * Returns 0 when the parameters are outside what the builder models. */
 size_t tva_h264_build_sps_pps(const VAPictureParameterBufferH264 *pic,
+                              int num_ref_l0_default_minus1,
+                              int num_ref_l1_default_minus1,
                               VAProfile profile, uint8_t *out, size_t cap);
 
 /* ------------------------------------------------------- NAL submission */
@@ -1583,6 +1587,17 @@ static VAStatus tva_RenderPicture(VADriverContextP ctx, VAContextID id,
                 c->have_pic = 1;
             }
             break;
+        case VASliceParameterBufferType:
+            /* num_ref_idx_l0/l1 belong to the slice buffer, and its header
+             * documents them as the PPS defaults when the override flag is
+             * clear - which is exactly what the synthetic PPS has to carry. */
+            if (b->size >= sizeof(VASliceParameterBufferH264) &&
+                c->profile != VAProfileHEVCMain &&
+                c->profile != VAProfileHEVCMain10) {
+                memcpy(&c->slice, b->data, sizeof(c->slice));
+                c->have_slice = 1;
+            }
+            break;
         case VASliceDataBufferType:
         case VAEncCodedBufferType: {
             /* Only slice DATA is bitstream.  Slice PARAMETER buffers describe
@@ -1670,6 +1685,41 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
     if (codec_of_profile(c->profile) == ACCEL_CODEC_H264 &&
         !c->ps_sent && c->have_pic && getenv("TVA_VA_SPS_SYNTH")) {
         uint8_t ps[512];
+        size_t n_file = 0;
+        /* EXPERIMENT: take the parameter sets straight out of the elementary
+         * stream instead of synthesising them.  Everything else stays the
+         * same, so this isolates "is the synthesised pair good enough" from
+         * every other difference between this path and the working one. */
+        const char *psf = getenv("TVA_VA_PS_FILE");
+        if (psf) {
+            FILE *f = fopen(psf, "rb");
+            if (f) {
+                static uint8_t raw[1 << 20];
+                size_t rn = fread(raw, 1, sizeof(raw), f);
+                fclose(f);
+                for (size_t i = 0; i + 4 < rn && n_file + 64 < sizeof(ps); i++) {
+                    size_t sc = 0;
+                    if (raw[i] == 0 && raw[i+1] == 0 && raw[i+2] == 1) sc = 3;
+                    else if (raw[i] == 0 && raw[i+1] == 0 && raw[i+2] == 0 && raw[i+3] == 1) sc = 4;
+                    if (!sc) continue;
+                    size_t h = i + sc;
+                    if (h >= rn) break;
+                    int t = raw[h] & 0x1f;
+                    if (t != 7 && t != 8) continue;
+                    size_t e = h + 1;
+                    while (e + 3 <= rn &&
+                           !(raw[e] == 0 && raw[e+1] == 0 &&
+                             (raw[e+2] == 1 || (raw[e+2] == 0 && raw[e+3] == 1))))
+                        e++;
+                    if (e + 3 > rn) e = rn;
+                    memcpy(ps + n_file, "\x00\x00\x00\x01", 4); n_file += 4;
+                    size_t body = e - h;
+                    memcpy(ps + n_file, raw + h, body); n_file += body;
+                    i = e - 1;
+                }
+            }
+            if (n_file) DBG("using parameter sets from %s (%zu bytes)", psf, n_file);
+        }
         /* Diagnostic: the SPS we synthesise is only as correct as these
          * fields.  If the decoder accepts input and emits almost nothing, the
          * first thing to check is whether they match the stream actually
@@ -1684,7 +1734,10 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
             c->pic.picture_width_in_mbs_minus1,
             c->pic.picture_height_in_mbs_minus1,
             c->pic.pic_fields.bits.entropy_coding_mode_flag);
-        size_t n = tva_h264_build_sps_pps(&c->pic, c->profile, ps, sizeof(ps));
+        size_t n = n_file ? n_file : tva_h264_build_sps_pps(&c->pic,
+                                          c->have_slice ? c->slice.num_ref_idx_l0_active_minus1 : 0,
+                                          c->have_slice ? c->slice.num_ref_idx_l1_active_minus1 : 0,
+                                          c->profile, ps, sizeof(ps));
         if (n > 0) {
             /* EXPERIMENT (H1): submit the parameter sets in the SAME uplink
              * unit as the first IDR instead of as a unit of their own.

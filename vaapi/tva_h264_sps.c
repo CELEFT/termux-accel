@@ -134,6 +134,8 @@ static uint32_t profile_idc_of(VAProfile p, int *chroma_base)
  * that contradicts the slices.
  */
 size_t tva_h264_build_sps_pps(const VAPictureParameterBufferH264 *pic,
+                              int num_ref_l0_default_minus1,
+                              int num_ref_l1_default_minus1,
                               VAProfile profile,
                               uint8_t *out, size_t cap)
 {
@@ -159,6 +161,9 @@ size_t tva_h264_build_sps_pps(const VAPictureParameterBufferH264 *pic,
 
     bw_bits(&w, prof, 8);                            /* profile_idc        */
     bw_bits(&w, 0, 8);                               /* constraint flags   */
+    /* level_idc: VAPictureParameterBufferH264 does NOT carry it, so this is
+     * a fixed declaration.  It is one of the remaining differences from the
+     * stream's own SPS (which says 31) and part of the open bisect. */
     bw_bits(&w, 40, 8);                              /* level_idc (4.0)    */
     bw_ue(&w, 0);                                    /* sps id             */
     if (prof == 100) {
@@ -188,7 +193,28 @@ size_t tva_h264_build_sps_pps(const VAPictureParameterBufferH264 *pic,
     bw_bit(&w, 1);                                   /* frame_mbs_only     */
     bw_bit(&w, pic->seq_fields.bits.direct_8x8_inference_flag);
     bw_bit(&w, 0);                                   /* frame_cropping     */
-    bw_bit(&w, 0);                                   /* vui_parameters     */
+
+    /* VUI with timing info only.
+     *
+     * A minimal SPS with no VUI at all is legal, and a software decoder does
+     * not care - but the hardware decoder on this device accepts input and
+     * then stops producing after three pictures.  Measured: the identical
+     * slices decoded 90/90 when the stream's own SPS/PPS were handed over
+     * instead of the synthesised pair, and the only structural difference
+     * between the two SPS is this block. */
+    bw_bit(&w, 1);                                   /* vui_parameters     */
+    bw_bit(&w, 0);                                   /* aspect_ratio_info  */
+    bw_bit(&w, 0);                                   /* overscan_info      */
+    bw_bit(&w, 0);                                   /* video_signal_type  */
+    bw_bit(&w, 0);                                   /* chroma_loc_info    */
+    bw_bit(&w, 1);                                   /* timing_info        */
+    bw_bits(&w, 1, 32);                              /* num_units_in_tick  */
+    bw_bits(&w, 50, 32);                             /* time_scale (25Hz×2) */
+    bw_bit(&w, 1);                                   /* fixed_frame_rate   */
+    bw_bit(&w, 0);                                   /* nal_hrd_parameters */
+    bw_bit(&w, 0);                                   /* vcl_hrd_parameters */
+    bw_bit(&w, 0);                                   /* pic_struct_present */
+    bw_bit(&w, 0);                                   /* bitstream_restrict */
     bw_trailing(&w);
 
     if (w.over) return 0;
@@ -204,13 +230,23 @@ size_t tva_h264_build_sps_pps(const VAPictureParameterBufferH264 *pic,
     bw_bit(&w, pic->pic_fields.bits.entropy_coding_mode_flag);
     bw_bit(&w, pic->pic_fields.bits.pic_order_present_flag);
     bw_ue(&w, 0);                                    /* num_slice_groups-1 */
-    bw_ue(&w, 0);                                    /* num_ref_idx_l0-1   */
-    bw_ue(&w, 0);                                    /* num_ref_idx_l1-1   */
+    /* These must come from the stream, not from a zero default.  A PPS that
+     * claims fewer reference frames than the slices actually use makes the
+     * decoder parse the reference indices of every P slice against the wrong
+     * list, and a wrong pic_init_qp / chroma_qp_index_offset makes the
+     * residual decode fail.  Measured on a real stream: the encoder wrote
+     * l0_default=2, pic_init_qp=-3, chroma_qp_offset=-2, while a zero-default
+     * PPS let software decode limp through with "negative number of zero
+     * coeffs" and a hardware decoder stop after three pictures. */
+    if (num_ref_l0_default_minus1 < 0) num_ref_l0_default_minus1 = 0;
+    if (num_ref_l1_default_minus1 < 0) num_ref_l1_default_minus1 = 0;
+    bw_ue(&w, (unsigned)num_ref_l0_default_minus1);
+    bw_ue(&w, (unsigned)num_ref_l1_default_minus1);
     bw_bit(&w, pic->pic_fields.bits.weighted_pred_flag);
     bw_bits(&w, pic->pic_fields.bits.weighted_bipred_idc, 2);
-    bw_se(&w, 0);                                    /* pic_init_qp - 26   */
-    bw_se(&w, 0);                                    /* pic_init_qs - 26   */
-    bw_se(&w, 0);                                    /* chroma_qp_index    */
+    bw_se(&w, pic->pic_init_qp_minus26);
+    bw_se(&w, pic->pic_init_qs_minus26);
+    bw_se(&w, pic->chroma_qp_index_offset);
     bw_bit(&w, pic->pic_fields.bits.deblocking_filter_control_present_flag);
     bw_bit(&w, pic->pic_fields.bits.constrained_intra_pred_flag);
     bw_bit(&w, pic->pic_fields.bits.redundant_pic_cnt_present_flag);

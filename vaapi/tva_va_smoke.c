@@ -186,7 +186,12 @@ int main(int argc, char **argv)
      * decoder had stalled when the instrument had simply never given it room.
      * Keeping a few pictures in flight and draining the oldest is also how a
      * real decoder is driven. */
-    const int depth = 4;
+    /* Pipeline depth is what separates this instrument from a client that
+     * syncs every frame (ffmpeg's vaapi decoder).  Exposed so the two paces
+     * can be compared on identical streams and identical code. */
+    int depth = getenv("TVA_VA_DEPTH") ? atoi(getenv("TVA_VA_DEPTH")) : 4;
+    if (depth < 1) depth = 1;
+    if (depth > NSURF - 1) depth = NSURF - 1;
     int ring_have[NSURF];
     memset(ring_have, 0, sizeof(ring_have));
 

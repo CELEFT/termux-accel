@@ -266,3 +266,76 @@ B 组的合并单元**确实被分类为 data 并进入解码器**（`class(csd)
 | AV1 3840×2160 | PASS | 30/30 |
 
 （首轮回归曾因漏设 `TVA_VA_DEBUG=1` 得到 stored=0，那是日志未开，非回归；已重跑取真实计数。）
+
+---
+
+# 第三轮：根因锁定为**合成参数集的保真度**（2026-12-06 13:35）
+
+## 决定性对照
+
+同一二进制、同一码流、同一 daemon，**只改变参数集来源**：
+
+| 参数集来源 | ffmpeg exit | 驱动 stored | daemon VIDEO | 入队 |
+|---|---|---|---|---|
+| 合成（`TVA_VA_SPS_SYNTH=1`） | 251 | **3** | 3 | 10–12 |
+| **文件里的真实 SPS/PPS**（`TVA_VA_PS_FILE=<stream>`） | **0** | **90** | **90** | **90** |
+
+```
+[tva-va] using parameter sets from .../testdata/h264_baseline.h264 (114 bytes)
+[tva-va] synthesised SPS+PPS (114 bytes) after DECCFG
+→ stored=90  VIDEO=90  入队=90  exit=0
+```
+
+**结论：整条 ffmpeg → VA-API → MediaCodec 链路是通的。**
+唯一的缺陷是合成器产出的 SPS/PPS 与该设备解码器所要求的不完全一致。
+
+## 本轮排除的假设
+
+| 假设 | 结果 | 证据 |
+|---|---|---|
+| AU 打包方式（H1） | **否决** | 合并与不合并同为 3 帧，且合并单元已正确分类为 data |
+| CSD 提交时序（H2） | **否决** | smoke 路径同样在 start 之后以 CODEC_CONFIG 提交，90/90 |
+| 喂入节奏 / 输入饥饿（H4） | **否决** | smoke 在 `TVA_VA_DEPTH=1`（每帧同步）下仍 90/90 |
+| PPS 内容 | **已修正，非根因** | 修正后 PPS 与真实流逐字节一致（`68cb83cb20`），仍 3 帧 |
+| VUI 缺失 | **已加，非根因** | 加入最小 VUI 后仍 3 帧 |
+
+## 已修正的内容（保留）
+
+1. **PPS 使用真实字段**，不再写死 0：
+   - `num_ref_idx_l0_default_active_minus1` ← `VASliceParameterBufferH264`
+   - `pic_init_qp_minus26` / `pic_init_qs_minus26` / `chroma_qp_index_offset`
+     ← `VAPictureParameterBufferH264`
+   - 修正后合成 PPS 与真实 PPS **逐字节一致**。
+2. **SPS 加入最小 VUI**（timing_info）。
+3. **`TVA_VA_DEPTH`**：smoke 的流水深度可配置，用于隔离喂入节奏。
+4. **`TVA_VA_PS_FILE`**：实验开关，从基本码流读取真实 SPS/PPS 替代合成。
+
+## 仍未定位：合成 SPS 与真实 SPS 的剩余差异
+
+已知差异（合成 vs 真实）：
+
+| 字段 | 合成 | 真实 | 说明 |
+|---|---|---|---|
+| `constraint_set_flags` | 0x00 | 0xC0 | VA-API **不提供**该字段 |
+| `level_idc` | 40 (写死) | 31 | VA-API **不提供**该字段 |
+| VUI 内容 | 最小（仅 timing） | 完整 | 已加最小版，非根因 |
+| SPS 尾部 | `…05 b9` | `…05 bb 01 10 …` | 受上述字段影响 |
+
+`VAPictureParameterBufferH264` **不携带** `level_idc` 与 constraint flags
+（已用 `grep` 确认结构体无该成员），因此无法直接保真。
+
+## 下一步（最小实验建议）
+
+用二分法定位：把真实 SPS 的字段逐个替换为合成值，每步只改一个：
+
+1. 真实 SPS + 合成 PPS → 若 90 帧，问题在 SPS；若 3 帧，问题在 PPS。
+2. 在 1 的结论上，逐个替换 `constraint flags`（0xC0→0x00）、`level_idc`（31→40）、VUI。
+3. 定位到具体字段后，再决定修法：
+   - 若 `level_idc` 是关键 → 从 `VAConfigAttrib` 或驱动配置里取，或按分辨率推导合规值。
+   - 若 constraint flags 是关键 → 按 profile 按惯例写入（Baseline/Main 写 0xC0）。
+   - 若 VUI 是关键 → 按 `VAPictureParameterBufferH264` 可用信息补全。
+
+## 本轮回归
+
+七项 smoke 在分类器改动后全部通过（90/90 ×3、30/30 ×4，luma 非零）。
+`TVA_VA_DEPTH` 与 `TVA_VA_PS_FILE` 均为默认关闭的实验开关。
