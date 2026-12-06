@@ -101,7 +101,7 @@ TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...
 | 流式扫描（读整个文件） | NOT IMPLEMENTED（参数集在第 1 MiB 之后的文件被拒绝，不是被读取） |
 | NAL 完整性（forbidden_zero_bit、EPB 合法性、NAL 真正结束） | NOT IMPLEMENTED（只校验 NAL header 的位置与类型，未做完整语法校验） |
 | 多 PPS：仅支持单 SPS + 单 PPS | IMPLEMENTED（自动化用例未覆盖） |
-| 不同 PPS ID 的自动化 fixture | NOT IMPLEMENTED（代码接受任意 PPS ID，但还没有已跑通的用例） |
+| 不同 PPS ID 的自动化 fixture | AUTOMATED TESTED（PPS-ID-0/1/255、10 组往返、fixture 复现码流 PPS 逐字节一致；变异测试确认恒写 0 会被抓到。生产 builder 仍固定 pps_id=0/sps_id=0 —— VA-API 不提供 id） |
 | FFmpeg 第 4 帧停滞定位（第 8 章） | NOT RUN |
 | `have_pic` 生命周期实测 | NOT MEASURED |
 | 多 slice 参数冲突拒绝 | NOT IMPLEMENTED |
