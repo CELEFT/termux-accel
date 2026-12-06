@@ -71,6 +71,10 @@ static const struct prof_ent k_prof_entries[] = {
     { VAProfileHEVCMain10,              VAEntrypointVLD },
     { VAProfileVP8Version0_3,           VAEntrypointVLD },
     { VAProfileVP9Profile0,             VAEntrypointVLD },
+    /* AV1 has no Annex-B framing: a temporal unit is a run of OBUs, so the
+     * client must hand it over frame by frame and the backend feeds it
+     * straight to MediaCodec.  Measured: the device reports an av01 decoder. */
+    { VAProfileAV1Profile0,             VAEntrypointVLD },
 
     /* Encode.  Advertised only for the codecs the daemon's venc.mediacodec
      * backend actually creates (measured: createEncoderByType succeeds for
@@ -533,6 +537,9 @@ static int drain_once(struct tva_va_driver *d, int encode, uint32_t want,
     return stored;
 }
 
+/* Defined in the decode-helper section below; needed by submit_picture. */
+static uint32_t codec_of_profile(VAProfile p);
+
 /* ------------------------------------------------------- NAL submission */
 static size_t find_start_code(const uint8_t *b, size_t n, size_t from)
 {
@@ -606,6 +613,13 @@ static int submit_unit(struct tva_va_driver *d, const uint8_t *p, size_t len,
 
 static int submit_picture(struct tva_va_driver *d, struct tva_va_context *c)
 {
+    /* Only H.264 and HEVC frame the bitstream with Annex-B start codes.  VP8,
+     * VP9 and AV1 carry whole frames / OBUs and MUST NOT have one prepended:
+     * a literal 00 00 00 01 in front of an OBU is corrupt data, and MediaCodec
+     * answers with no frame and no error - the familiar silent shape. */
+    const uint32_t vcodec = codec_of_profile(c->profile);
+    const int nal_codec = (vcodec == ACCEL_CODEC_H264 ||
+                           vcodec == ACCEL_CODEC_HEVC);
     if (!c->bs_len) {
         DBG("EndPicture: nothing accumulated (RenderPicture saw no slice data)");
         return 0;
@@ -620,7 +634,7 @@ static int submit_picture(struct tva_va_driver *d, struct tva_va_context *c)
     if (pos == (size_t)-1) {
         /* No Annex-B framing at all (VP8/VP9/AV1 carry whole frames).  Hand
          * the unit over as-is; the backend feeds it straight to the codec. */
-        return submit_unit(d, b, n, c->target, 1);
+        return submit_unit(d, b, n, c->target, nal_codec);
     }
 
     /* Bytes before the first start code are a NAL that lost its prefix; give
@@ -664,6 +678,8 @@ static uint32_t codec_of_profile(VAProfile p)
     case VAProfileVP9Profile1:
     case VAProfileVP9Profile2:
     case VAProfileVP9Profile3:         return ACCEL_CODEC_VP9;
+    case VAProfileAV1Profile0:
+    case VAProfileAV1Profile1:         return ACCEL_CODEC_AV1;
     default:                           return ACCEL_CODEC_UNKNOWN;
     }
 }

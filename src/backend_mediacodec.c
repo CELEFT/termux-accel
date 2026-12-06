@@ -69,6 +69,22 @@
  * only knows the device class. */
 enum mc_codec { MC_H264 = 0, MC_HEVC, MC_VP9, MC_VP8, MC_AV1 };
 
+/* The wire numbering (ACCEL_CODEC_*) and the internal one (mc_codec) are NOT
+ * the same: the wire orders VP8=2, VP9=3 while mc_codec has VP9=2, VP8=3.
+ * H.264, HEVC and AV1 happen to coincide, which is exactly why a cast would
+ * look correct until the first VP8 stream.  Map explicitly. */
+static int mc_from_wire(uint32_t w)
+{
+    switch (w) {
+    case ACCEL_CODEC_H264: return MC_H264;
+    case ACCEL_CODEC_HEVC: return MC_HEVC;
+    case ACCEL_CODEC_VP8:  return MC_VP8;
+    case ACCEL_CODEC_VP9:  return MC_VP9;
+    case ACCEL_CODEC_AV1:  return MC_AV1;
+    default:               return -1;
+    }
+}
+
 static const char *mc_mime(int id)
 {
     switch (id) {
@@ -545,7 +561,9 @@ static int mc_execute(void *ctx, accel_task_t *t)
             struct accel_dec_cfg dcfg;
             memcpy(&dcfg, in + sizeof(dh), sizeof(dcfg));
             int new_codec = (dcfg.codec == ACCEL_CODEC_UNKNOWN)
-                                ? c->codec_id : (int)dcfg.codec;
+                                ? c->codec_id : mc_from_wire(dcfg.codec);
+            if (new_codec < 0)
+                new_codec = c->codec_id;
             int changed = (dcfg.width  != (uint32_t)c->declared_w) ||
                           (dcfg.height != (uint32_t)c->declared_h) ||
                           (new_codec   != c->codec_id);

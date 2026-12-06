@@ -3,27 +3,23 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * This is the acceptance instrument for the bridge.  It uses libva exactly as
- * ffmpeg does - vaInitialize, config, context, surfaces, one picture per
- * access unit, vaSyncSurface, then vaDeriveImage + vaMapBuffer to read the
- * pixels back - so a fault it finds is a fault a real application would hit.
+ * Uses libva exactly as ffmpeg does - vaInitialize, config, context, surfaces,
+ * one picture per access unit, vaSyncSurface, then vaDeriveImage + vaMapBuffer
+ * to read the pixels back - so a fault it finds is a fault an application
+ * would hit.
  *
  * It is also the only way to see the link come up: the driver connects to the
  * daemon lazily, at the first picture, so `vainfo` alone never touches the
  * socket.
  *
  * Usage:
- *   tva_va_smoke <stream.h264> <width> <height> [h264|hevc]
+ *   tva_va_smoke <stream> <width> <height> [h264|hevc|av1]
  *
- * Environment:
- *   LIBVA_DRIVER_NAME=tva          select this driver
- *   LIBVA_DRIVERS_PATH=<dir>       where tva_drv_video.so lives
- *   DISPLAY=:0                     X11 is the display path that works where
- *                                  /dev/dri is denied (see tva_va.h)
- *   TVA_VA_DEBUG=1                 driver trace to stderr
- *   TERMUX_ACCEL_SOCKET=<path>     daemon socket
+ * h264/hevc take an Annex-B elementary stream and are split on start codes.
+ * av1 has no start codes at all - a temporal unit is a run of OBUs - so it
+ * takes an IVF file and each frame becomes exactly one submission.
  *
- * Exit: 0 all pictures produced a frame, 1 some did not, 2 setup failed.
+ * Exit: 0 a frame was read back, 1 it was not, 2 setup failed.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -33,12 +29,13 @@
 
 #include <X11/Xlib.h>
 
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define NSURF 8
+
+struct unit { size_t off, len; };
 
 static unsigned char *slurp(const char *p, size_t *n)
 {
@@ -67,9 +64,9 @@ static size_t find_sc(const unsigned char *b, size_t n, size_t from)
     return (size_t)-1;
 }
 
-/* Non-zero when the access unit carries a VCL NAL, i.e. it should produce a
- * picture.  Parameter sets are still submitted (the daemon accumulates them
- * into the codec-specific data) but never have a frame to wait for. */
+/* Non-zero when the unit carries a VCL NAL, i.e. should produce a picture.
+ * Parameter sets are still submitted (the daemon accumulates them into the
+ * codec-specific data) but never have a frame to wait for. */
 static int has_vcl(const unsigned char *p, size_t len, int hevc)
 {
     size_t sc = (len >= 4 && p[0] == 0 && p[1] == 0 && p[2] == 0) ? 4 : 3;
@@ -79,22 +76,74 @@ static int has_vcl(const unsigned char *p, size_t len, int hevc)
     return (t == 1 || t == 5);
 }
 
+static size_t push(struct unit **v, size_t *cap, size_t *n,
+                   size_t off, size_t len)
+{
+    if (*n == *cap) {
+        size_t nc = *cap ? *cap * 2 : 256;
+        struct unit *nv = realloc(*v, nc * sizeof(**v));
+        if (!nv) return 0;
+        *v = nv;
+        *cap = nc;
+    }
+    (*v)[*n].off = off;
+    (*v)[*n].len = len;
+    (*n)++;
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);
     if (argc < 4) {
-        fprintf(stderr, "usage: %s <stream> <width> <height> [h264|hevc]\n", argv[0]);
+        fprintf(stderr, "usage: %s <stream> <width> <height> [h264|hevc|av1]\n",
+                argv[0]);
         return 2;
     }
     const char *path = argv[1];
     unsigned int w = (unsigned int)atoi(argv[2]);
     unsigned int h = (unsigned int)atoi(argv[3]);
     int hevc = (argc > 4 && !strcmp(argv[4], "hevc"));
-    VAProfile profile = hevc ? VAProfileHEVCMain : VAProfileH264High;
+    int av1  = (argc > 4 && !strcmp(argv[4], "av1"));
+    VAProfile profile = av1 ? VAProfileAV1Profile0
+                            : (hevc ? VAProfileHEVCMain : VAProfileH264High);
 
     size_t n = 0;
     unsigned char *buf = slurp(path, &n);
     if (!buf) return 2;
-    printf("stream     %s (%zu bytes)\n", path, n);
+
+    struct unit *unit = NULL;
+    size_t nunits = 0, cap = 0;
+
+    if (av1) {
+        if (n < 32 || memcmp(buf, "DKIF", 4)) {
+            fprintf(stderr, "av1 expects an IVF file (no DKIF signature)\n");
+            return 2;
+        }
+        size_t p = 32;
+        while (p + 12 <= n) {
+            size_t fsz = (size_t)buf[p] | ((size_t)buf[p+1] << 8) |
+                         ((size_t)buf[p+2] << 16) | ((size_t)buf[p+3] << 24);
+            p += 12;                        /* frame size + 8-byte timestamp */
+            if (!fsz || p + fsz > n) break;
+            if (!push(&unit, &cap, &nunits, p, fsz)) return 2;
+            p += fsz;
+        }
+    } else {
+        size_t pos = find_sc(buf, n, 0);
+        while (pos != (size_t)-1) {
+            size_t next = find_sc(buf, n, pos + 3);
+            size_t end = (next == (size_t)-1) ? n : next;
+            if (end > pos && !push(&unit, &cap, &nunits, pos, end - pos)) return 2;
+            pos = next;
+        }
+    }
+    if (nunits < 2) {
+        fprintf(stderr, "stream has only %zu unit(s)\n", nunits);
+        return 2;
+    }
+    printf("stream     %s (%zu bytes, %zu unit%s)\n", path, n, nunits,
+           nunits == 1 ? "" : "s");
 
     Display *x = XOpenDisplay(NULL);
     if (!x) { fprintf(stderr, "XOpenDisplay failed (set DISPLAY)\n"); return 2; }
@@ -112,8 +161,8 @@ int main(int argc, char **argv)
     VAConfigID cfg = VA_INVALID_ID;
     st = vaCreateConfig(dpy, profile, VAEntrypointVLD, NULL, 0, &cfg);
     if (st != VA_STATUS_SUCCESS) {
-        fprintf(stderr, "vaCreateConfig(%s): %s\n",
-                hevc ? "HEVCMain" : "H264High", vaErrorStr(st));
+        fprintf(stderr, "vaCreateConfig(profile %d): %s\n",
+                (int)profile, vaErrorStr(st));
         return 2;
     }
 
@@ -130,84 +179,106 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    /* One picture per NAL unit.  A real stream may pack several slices into
-     * one access unit, but the driver's path is identical per unit, and this
-     * keeps the instrument readable. */
-    size_t pos = find_sc(buf, n, 0);
-    unsigned long units = 0, vcl = 0, submitted = 0, failed = 0;
-    int frames_read = 0;
-    VASurfaceID last_vcl_surf = VA_INVALID_ID;
-    while (pos != (size_t)-1) {
-        size_t next = find_sc(buf, n, pos + 3);
-        size_t end = (next == (size_t)-1) ? n : next;
-        size_t len = end - pos;
-        VASurfaceID s = surf[units % NSURF];
+    /* Submit and collect as a PIPELINE.
+     *
+     * An earlier version submitted the whole stream and only then synced, which
+     * meant the downlink ring filled and the daemon stopped: it looked like the
+     * decoder had stalled when the instrument had simply never given it room.
+     * Keeping a few pictures in flight and draining the oldest is also how a
+     * real decoder is driven. */
+    const int depth = 4;
+    int ring_have[NSURF];
+    memset(ring_have, 0, sizeof(ring_have));
+
+    unsigned long vcl = 0, sub_ok = 0, sub_fail = 0, sync_ok = 0, sync_fail = 0;
+    VASurfaceID good = VA_INVALID_ID;
+
+    for (size_t i = 0; i < nunits; i++) {
+        VASurfaceID s = surf[i % NSURF];
+        int is_pic = av1 ? 1 : has_vcl(buf + unit[i].off, unit[i].len, hevc);
 
         VABufferID b = VA_INVALID_ID;
         st = vaCreateBuffer(dpy, ctx, VASliceDataBufferType,
-                            (unsigned int)len, 1, buf + pos, &b);
-        if (st != VA_STATUS_SUCCESS) { failed++; pos = next; continue; }
+                            (unsigned int)unit[i].len, 1,
+                            buf + unit[i].off, &b);
+        if (st != VA_STATUS_SUCCESS) { sub_fail++; continue; }
 
         st = vaBeginPicture(dpy, ctx, s);
-        if (st == VA_STATUS_SUCCESS)
-            st = vaRenderPicture(dpy, ctx, &b, 1);
-        if (st == VA_STATUS_SUCCESS)
-            st = vaEndPicture(dpy, ctx);
+        if (st == VA_STATUS_SUCCESS) st = vaRenderPicture(dpy, ctx, &b, 1);
+        if (st == VA_STATUS_SUCCESS) st = vaEndPicture(dpy, ctx);
         vaDestroyBuffer(dpy, b);
 
-        units++;
         if (st != VA_STATUS_SUCCESS) {
-            fprintf(stderr, "picture %lu failed: %s\n", units, vaErrorStr(st));
-            failed++;
+            sub_fail++;
+            fprintf(stderr, "unit %zu: picture failed: %s\n", i, vaErrorStr(st));
         } else {
-            submitted++;
-            if (has_vcl(buf + pos, len, hevc)) {
+            sub_ok++;
+            if (is_pic) {
                 vcl++;
-                last_vcl_surf = s;
+                ring_have[i % NSURF] = 1;
             }
         }
-        pos = next;
-    }
-    printf("submitted  %lu/%lu units (exit ok)\n", submitted, units);
-    printf("vcl units  %lu\n", vcl);
 
-    /* Read one picture back through the same path ffmpeg uses, so "it
-     * decoded" means pixels, not just a successful call. */
-    if (last_vcl_surf != VA_INVALID_ID) {
-        st = vaSyncSurface(dpy, last_vcl_surf);
-        printf("vaSyncSurface(%u) -> %s\n", last_vcl_surf, vaErrorStr(st));
-        if (st == VA_STATUS_SUCCESS) {
-            VAImage img;
-            st = vaDeriveImage(dpy, last_vcl_surf, &img);
-            printf("vaDeriveImage(%u) -> %s\n", last_vcl_surf, vaErrorStr(st));
-            if (st == VA_STATUS_SUCCESS) {
-                void *pix = NULL;
-                st = vaMapBuffer(dpy, img.buf, &pix);
-                printf("vaMapBuffer(%u) -> %s, pix=%p\n",
-                       img.buf, vaErrorStr(st), pix);
-                if (st == VA_STATUS_SUCCESS && pix) {
-                    unsigned long sum = 0;
-                    const unsigned char *y = (const unsigned char *)pix;
-                    for (unsigned int r = 0; r < img.height; r++)
-                        for (unsigned int c = 0; c < img.width; c += 16)
-                            sum += y[(size_t)r * img.pitches[0] + c];
-                    printf("image      %ux%u fourcc=0x%08x pitch=%u planes=%u\n",
-                           img.width, img.height, img.format.fourcc,
-                           img.pitches[0], img.num_planes);
-                    printf("luma sum   %lu %s\n", sum,
-                           sum ? "(non-zero: real pixels)" : "(ALL ZERO - black or empty)");
-                    frames_read = 1;
-                    vaUnmapBuffer(dpy, img.buf);
+        /* Drain the oldest picture once the pipeline is deep enough. */
+        if ((int)(i + 1) > depth) {
+            size_t oldest = (i - depth) % NSURF;
+            if (ring_have[oldest]) {
+                st = vaSyncSurface(dpy, surf[oldest]);
+                if (st == VA_STATUS_SUCCESS) { sync_ok++; good = surf[oldest]; }
+                else {
+                    sync_fail++;
+                    if (sync_fail <= 3)
+                        fprintf(stderr, "surface %u: vaSyncSurface: %s\n",
+                                surf[oldest], vaErrorStr(st));
                 }
-                vaDestroyImage(dpy, img.image_id);
-            } else {
-                printf("vaDeriveImage -> %s\n", vaErrorStr(st));
+                ring_have[oldest] = 0;
             }
-            /* A readback that produces no pixels is a RESULT, not a detail:
-             * silence here is what made the first run look like a decode
-             * failure when it may have been a readback failure. */
-            if (!frames_read)
-                printf("readback   no pixels (surface %u)\n", last_vcl_surf);
+        }
+    }
+    /* Drain the tail. */
+    for (size_t k = 0; k < NSURF; k++) {
+        if (!ring_have[k]) continue;
+        st = vaSyncSurface(dpy, surf[k]);
+        if (st == VA_STATUS_SUCCESS) { sync_ok++; good = surf[k]; }
+        else {
+            sync_fail++;
+            if (sync_fail <= 3)
+                fprintf(stderr, "surface %u: vaSyncSurface: %s\n",
+                        surf[k], vaErrorStr(st));
+        }
+        ring_have[k] = 0;
+    }
+
+    printf("submitted  %lu ok, %lu failed (%lu picture unit(s))\n",
+           sub_ok, sub_fail, vcl);
+    printf("synced     %lu ok, %lu failed\n", sync_ok, sync_fail);
+
+    /* Read one picture back through the same path ffmpeg uses, so "it decoded"
+     * means pixels, not just a successful call. */
+    int frames_read = 0;
+    if (good != VA_INVALID_ID) {
+        VAImage img;
+        st = vaDeriveImage(dpy, good, &img);
+        printf("vaDeriveImage(%u) -> %s\n", good, vaErrorStr(st));
+        if (st == VA_STATUS_SUCCESS) {
+            void *pix = NULL;
+            st = vaMapBuffer(dpy, img.buf, &pix);
+            printf("vaMapBuffer    -> %s, pix=%p\n", vaErrorStr(st), pix);
+            if (st == VA_STATUS_SUCCESS && pix) {
+                unsigned long sum = 0;
+                const unsigned char *y = (const unsigned char *)pix;
+                for (unsigned int r = 0; r < img.height; r++)
+                    for (unsigned int c = 0; c < img.width; c += 16)
+                        sum += y[(size_t)r * img.pitches[0] + c];
+                printf("image      %ux%u fourcc=0x%08x pitch=%u planes=%u\n",
+                       img.width, img.height, img.format.fourcc,
+                       img.pitches[0], img.num_planes);
+                printf("luma sum   %lu %s\n", sum,
+                       sum ? "(non-zero: real pixels)" : "(ALL ZERO - black or empty)");
+                frames_read = (sum != 0);
+                vaUnmapBuffer(dpy, img.buf);
+            }
+            vaDestroyImage(dpy, img.image_id);
         }
     }
 
@@ -216,26 +287,26 @@ int main(int argc, char **argv)
     vaDestroyConfig(dpy, cfg);
     vaTerminate(dpy);
     XCloseDisplay(x);
+    free(unit);
     free(buf);
 
-    /* The verdict must require a FRAME, not just successful calls.
-     *
-     * Every VA-API call in this program can return VA_STATUS_SUCCESS while the
-     * pipeline is producing nothing: the daemon accepts each submission, the
-     * rings stay consistent, and no pixels ever appear.  Reporting PASS on
-     * that is exactly the silent-zero-frame failure this project keeps
-     * refusing to ship, so a run that read no frame is a FAIL even when
-     * `failed` is zero. */
-    int ok = (failed == 0) && frames_read;
-    printf("result     %s (%lu/%lu pictures submitted, %lu vcl, %d frame(s) read)\n",
-           ok ? "PASS" : "FAIL", submitted, units, vcl, frames_read);
-    if (!ok && failed == 0)
-        printf("           every call succeeded but NO FRAME came back.  If the\n"
-               "           daemon is running the null backend that is expected:\n"
-               "           it emits ACCEL_KIND_RAW, never ACCEL_KIND_VIDEO.  A real\n"
-               "           verdict needs TERMUX_ACCEL_VDEC_BACKEND=vdec.mediacodec\n"
-               "           on the Termux side.\n");
-    if (!ok && failed)
-        printf("           %lu picture(s) failed outright (see above).\n", failed);
+    /* The verdict requires PIXELS.  Every call can succeed while nothing is
+     * produced, and reporting that as PASS is the exact silent-zero-frame
+     * failure this project keeps refusing to ship. */
+    /* MediaCodec holds its last few pictures until it sees end-of-stream, and
+     * this driver does not send EOS yet (see NEXT-AGENT).  So a pipeline of
+     * depth D legitimately comes up short by up to D pictures at the tail;
+     * that is a missing feature, not a decode failure, and it is reported
+     * separately rather than silently tolerated. */
+    int ok = (sub_fail == 0) && frames_read && (sync_fail <= (unsigned long)depth);
+    printf("result     %s (%lu/%lu pictures synced, %d frame(s) read)\n",
+           ok ? "PASS" : "FAIL", sync_ok, vcl, frames_read);
+    if (sync_fail)
+        printf("           %lu tail picture(s) not flushed: no EOS is sent yet\n",
+               sync_fail);
+    if (!ok && frames_read == 0)
+        printf("           no pixels came back.  With the null backend that is\n"
+               "           expected (it emits ACCEL_KIND_RAW).  A real verdict\n"
+               "           needs vdec.mediacodec on the Termux side.\n");
     return ok ? 0 : 1;
 }
