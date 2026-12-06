@@ -1632,6 +1632,165 @@ static VAStatus tva_RenderPicture(VADriverContextP ctx, VAContextID id,
     return VA_STATUS_SUCCESS;
 }
 
+
+/* ---------------- H.264 parameter-set file validation ------------------- */
+/* A file that merely CONTAINS an SPS and a PPS is not a usable parameter set:
+ * the PPS has to reference an SPS that is present, neither NAL may be
+ * truncated, and a second, conflicting definition must not be silently
+ * out-voted by whichever came first.  Everything here is bounds-checked. */
+struct ps_walk { const uint8_t *b; size_t n, pos; };
+
+static int ps_next(struct ps_walk *w, const uint8_t **nal, size_t *len)
+{
+    size_t i = w->pos;
+    while (i + 3 <= w->n) {
+        size_t sc = 0;
+        if (w->b[i] == 0 && w->b[i+1] == 0 && w->b[i+2] == 1) sc = 3;
+        else if (i + 4 <= w->n && w->b[i] == 0 && w->b[i+1] == 0 &&
+                 w->b[i+2] == 0 && w->b[i+3] == 1) sc = 4;
+        if (!sc) { i++; continue; }
+        size_t h = i + sc;
+        if (h >= w->n) return 0;
+        size_t e = h + 1;
+        while (e + 3 <= w->n) {
+            if (w->b[e] == 0 && w->b[e+1] == 0 &&
+                (w->b[e+2] == 1 ||
+                 (e + 4 <= w->n && w->b[e+2] == 0 && w->b[e+3] == 1)))
+                break;
+            e++;
+        }
+        if (e + 3 > w->n) e = w->n;
+        *nal = w->b + h; *len = e - h; w->pos = e;
+        return *len > 0;
+    }
+    return 0;
+}
+
+/* Strip emulation prevention; returns 0 if the destination is too small. */
+static int ps_unepb(const uint8_t *in, size_t n, uint8_t *out, size_t cap, size_t *on)
+{
+    size_t o = 0; int zeros = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (zeros >= 2 && in[i] == 3) { zeros = 0; continue; }
+        if (o >= cap) return 0;
+        out[o++] = in[i];
+        zeros = (in[i] == 0) ? zeros + 1 : 0;
+    }
+    *on = o;
+    return 1;
+}
+
+struct ps_br { const uint8_t *p; size_t n, bit; int err; };
+
+static unsigned ps_u(struct ps_br *r, int bits)
+{
+    unsigned v = 0;
+    while (bits--) {
+        if (r->bit / 8 >= r->n) { r->err = 1; return 0; }
+        v = (v << 1) | ((r->p[r->bit / 8] >> (7 - (r->bit % 8))) & 1u);
+        r->bit++;
+    }
+    return v;
+}
+
+static unsigned ps_ue(struct ps_br *r)
+{
+    int z = 0;
+    while (!r->err) {
+        unsigned b = ps_u(r, 1);
+        if (r->err) return 0;
+        if (b) break;
+        if (++z > 31) { r->err = 1; return 0; }
+    }
+    return (1u << z) - 1 + ps_u(r, z);
+}
+
+/* SPS: profile_idc, constraint flags, level_idc, then seq_parameter_set_id. */
+static int ps_sps_id(const uint8_t *nal, size_t len, unsigned *id)
+{
+    if (len < 4 || (nal[0] & 0x1f) != 7) return -1;
+    uint8_t rbsp[64]; size_t rn = 0;
+    if (!ps_unepb(nal + 1, len - 1, rbsp, sizeof rbsp, &rn)) return -1;
+    struct ps_br r = { rbsp, rn, 0, 0 };
+    (void)ps_u(&r, 8); (void)ps_u(&r, 8); (void)ps_u(&r, 8);
+    *id = ps_ue(&r);
+    return r.err || *id > 31 ? -1 : 0;
+}
+
+/* PPS: pic_parameter_set_id then seq_parameter_set_id. */
+static int ps_pps_ids(const uint8_t *nal, size_t len, unsigned *pps, unsigned *sps)
+{
+    if (len < 3 || (nal[0] & 0x1f) != 8) return -1;
+    uint8_t rbsp[64]; size_t rn = 0;
+    if (!ps_unepb(nal + 1, len - 1, rbsp, sizeof rbsp, &rn)) return -1;
+    struct ps_br r = { rbsp, rn, 0, 0 };
+    *pps = ps_ue(&r);
+    *sps = ps_ue(&r);
+    return r.err || *pps > 255 || *sps > 31 ? -1 : 0;
+}
+
+/* Returns 0 and fills out/out_len on success; on failure *why names the reason
+ * and nothing is written to out. */
+static int ps_load_file(const char *path, uint8_t *out, size_t cap,
+                        size_t *out_len, const char **why)
+{
+    *out_len = 0;
+    *why = "ps_file_open_failed";
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+
+    static uint8_t raw[1 << 20];
+    size_t rn = fread(raw, 1, sizeof raw, f);
+    int short_read = ferror(f);
+    fclose(f);
+    if (short_read) { *why = "ps_file_read_failed"; return -1; }
+    if (rn == sizeof raw) { *why = "ps_file_too_large"; return -1; }
+    if (rn == 0) { *why = "ps_empty"; return -1; }
+
+    const uint8_t *sps = NULL, *pps = NULL;
+    size_t sps_n = 0, pps_n = 0;
+    unsigned sps_id = 0, have_sps_id = 0;
+    unsigned pps_ref = 0, have_pps = 0;
+
+    struct ps_walk w = { raw, rn, 0 };
+    const uint8_t *nal = NULL; size_t len = 0;
+    while (ps_next(&w, &nal, &len)) {
+        unsigned t = nal[0] & 0x1f;
+        if (t == 7) {
+            unsigned id = 0;
+            if (ps_sps_id(nal, len, &id) < 0) { *why = "ps_sps_parse_failed"; return -1; }
+            if (have_sps_id) {
+                if (id != sps_id) { *why = "ps_conflicting_sps"; return -1; }
+                continue;                        /* identical duplicate */
+            }
+            sps = nal; sps_n = len; sps_id = id; have_sps_id = 1;
+        } else if (t == 8) {
+            unsigned pi = 0, si = 0;
+            if (ps_pps_ids(nal, len, &pi, &si) < 0) { *why = "ps_pps_parse_failed"; return -1; }
+            if (have_pps) {
+                if (si != pps_ref || pi != 0) { *why = "ps_conflicting_pps"; return -1; }
+                continue;
+            }
+            pps = nal; pps_n = len; pps_ref = si; have_pps = 1;
+        }
+    }
+
+    if (!sps) { *why = "ps_missing_sps"; return -1; }
+    if (!pps) { *why = "ps_missing_pps"; return -1; }
+    if (pps_ref != sps_id) { *why = "ps_sps_id_mismatch"; return -1; }
+
+    /* Assemble: 4-byte start code + NAL, twice. */
+    size_t need = (4 + sps_n) + (4 + pps_n);
+    if (need > cap) { *why = "ps_output_too_small"; return -1; }
+
+    memcpy(out, "\x00\x00\x00\x01", 4);
+    memcpy(out + 4, sps, sps_n);
+    memcpy(out + 4 + sps_n, "\x00\x00\x00\x01", 4);
+    memcpy(out + 8 + sps_n, pps, pps_n);
+    *out_len = need;
+    return 0;
+}
+
 static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
 {
     struct tva_va_driver *d = D(ctx);
@@ -1699,34 +1858,15 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
          * same, so this isolates "is the synthesised pair good enough" from
          * every other difference between this path and the working one. */
         const char *psf = getenv("TVA_VA_PS_FILE");
-        if (psf) {
-            FILE *f = fopen(psf, "rb");
-            if (f) {
-                static uint8_t raw[1 << 20];
-                size_t rn = fread(raw, 1, sizeof(raw), f);
-                fclose(f);
-                for (size_t i = 0; i + 4 < rn && n_file + 64 < sizeof(ps); i++) {
-                    size_t sc = 0;
-                    if (raw[i] == 0 && raw[i+1] == 0 && raw[i+2] == 1) sc = 3;
-                    else if (raw[i] == 0 && raw[i+1] == 0 && raw[i+2] == 0 && raw[i+3] == 1) sc = 4;
-                    if (!sc) continue;
-                    size_t h = i + sc;
-                    if (h >= rn) break;
-                    int t = raw[h] & 0x1f;
-                    if (t != 7 && t != 8) continue;
-                    size_t e = h + 1;
-                    while (e + 3 <= rn &&
-                           !(raw[e] == 0 && raw[e+1] == 0 &&
-                             (raw[e+2] == 1 || (raw[e+2] == 0 && raw[e+3] == 1))))
-                        e++;
-                    if (e + 3 > rn) e = rn;
-                    memcpy(ps + n_file, "\x00\x00\x00\x01", 4); n_file += 4;
-                    size_t body = e - h;
-                    memcpy(ps + n_file, raw + h, body); n_file += body;
-                    i = e - 1;
-                }
+        if (psf && psf[0]) {
+            const char *why = NULL;
+            if (ps_load_file(psf, ps, sizeof(ps), &n_file, &why) < 0) {
+                DBG("PS_FILE_REFUSED: reason=%s path=%s", why, psf);
+                c->failed = 1;
+                c->have_target = 0;
+                return VA_STATUS_ERROR_OPERATION_FAILED;
             }
-            if (n_file) DBG("using parameter sets from %s (%zu bytes)", psf, n_file);
+            DBG("loaded parameter sets from %s (%zu bytes, validated)", psf, n_file);
         }
         /* Diagnostic: the SPS we synthesise is only as correct as these
          * fields.  If the decoder accepts input and emits almost nothing, the
