@@ -8,7 +8,7 @@
 
 ## 目录
 
-1. 当前状态摘要（2026-12-06，HEAD `ce8d99a`）
+1. 当前状态摘要（2026-12-06）
 2. 使用说明（USAGE）
 3. VA-API 驱动说明（VAAPI）
 4. H.264 PPS / L0 验证（H264-PPS-L0-VALIDATION）
@@ -106,6 +106,10 @@ TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...
 | `have_pic` 生命周期实测 | NOT MEASURED |
 | 多 slice 参数冲突拒绝 | NOT IMPLEMENTED |
 | `make check-vaapi` | NOT IMPLEMENTED |
+| HEVC 参数集合成器（VPS/SPS/PPS） | IMPLEMENTED + AUTOMATED TESTED（与 4 个真实 x265 码流逐字节一致；**未接入驱动**） |
+| AV1 sequence header 合成器 | IMPLEMENTED + AUTOMATED TESTED（与真实 4K 样本 17 字节一致；**未接入驱动**） |
+| 参数集合成器的 extras 来源 | **NOT IMPLEMENTED** —— VA-API 不提供这些字段，驱动无缓存通路 |
+| VP8 / VP9 参数集合成 | NOT IMPLEMENTED |
 | slice header parser | NOT IMPLEMENTED |
 | HEVC/AV1/VP8/VP9 参数集合成 | NOT IMPLEMENTED |
 | 编码后端真机验证 | NOT IMPLEMENTED |
