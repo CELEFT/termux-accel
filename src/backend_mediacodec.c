@@ -157,25 +157,65 @@ static int nalu_header_offset(const uint8_t *b, size_t len, size_t *off_out)
 /* Is this unit a parameter set, i.e. does it belong in the CSD?
  * H.264: nal_unit_type = low 5 bits, SPS=7 PPS=8
  * HEVC : nal_unit_type = bits 1..6,   VPS=32 SPS=33 PPS=34 */
+/* Walk EVERY Annex-B NAL in the buffer and report what it contains.
+ *
+ * Looking only at the first NAL cannot tell a bare parameter-set submission
+ * from an access unit that legitimately begins with SPS and then carries the
+ * picture.  The old first-NAL rule classified the latter as pure CSD, so the
+ * whole unit - picture and all - was folded into codec-specific data and the
+ * decoder never saw a frame.  Measured: a merged SPS+PPS+IDR unit of 27,024 B
+ * produced 0 queued inputs and 0 frames, while the identical slice submitted
+ * on its own decoded normally.
+ *
+ * Returns 0 when at least one NAL was found, -1 otherwise. */
+static int nal_kinds(int codec_id, const uint8_t *b, size_t len,
+                     int *has_ps, int *has_vcl)
+{
+    size_t i = 0, n = 0;
+    *has_ps = 0;
+    *has_vcl = 0;
+
+    if (codec_id != MC_H264 && codec_id != MC_HEVC)
+        return -1;
+
+    while (i + 3 <= len) {
+        size_t sc = 0;
+        if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1)
+            sc = 3;
+        else if (i + 4 <= len && b[i] == 0 && b[i + 1] == 0 &&
+                 b[i + 2] == 0 && b[i + 3] == 1)
+            sc = 4;
+        if (!sc) { i++; continue; }
+
+        size_t h = i + sc;
+        if (h >= len)
+            break;
+
+        if (codec_id == MC_H264) {
+            int t = b[h] & 0x1f;
+            if (t == 7 || t == 8)          *has_ps  = 1;
+            else if (t >= 1 && t <= 5)     *has_vcl = 1;
+        } else {
+            int t = (b[h] >> 1) & 0x3f;
+            if (t == 32 || t == 33 || t == 34) *has_ps  = 1;
+            else if (t <= 31)                  *has_vcl = 1;
+        }
+        n++;
+        i = h;
+    }
+    return n ? 0 : -1;
+}
+
 static int is_param_set(int codec_id, const uint8_t *b, size_t len)
 {
-    size_t off = 0;
-    if (nalu_header_offset(b, len, &off) < 0)
-        return 0;
-    if (off >= len)
+    int ps = 0, vcl = 0;
+    if (nal_kinds(codec_id, b, len, &ps, &vcl) < 0)
         return 0;
 
-    if (codec_id == MC_H264) {
-        int t = b[off] & 0x1f;
-        return (t == 7 || t == 8);
-    }
-    if (codec_id == MC_HEVC) {
-        int t = (b[off] >> 1) & 0x3f;
-        return (t == 32 || t == 33 || t == 34);
-    }
-    /* VP8/VP9/AV1 have no Annex-B parameter sets: a whole frame or temporal
-     * unit is fed as-is.  AV1's sequence header is an OBU inside the unit. */
-    return 0;
+    /* CSD only when the unit carries NO picture data.  A unit that mixes
+     * parameter sets with VCL belongs on the decode path; the decoder parses
+     * the in-band parameter sets itself. */
+    return ps && !vcl;
 }
 
 /*
@@ -695,6 +735,14 @@ static int mc_execute(void *ctx, accel_task_t *t)
 
     /* Parameter sets accumulate; they produce no picture.  Still an accepted
      * submission, so the caller releases the ring slot. */
+    {
+        int ps = 0, vcl = 0;
+        if (getenv("TVA_MC_TRACE") &&
+            nal_kinds(c->codec_id, in, in_len, &ps, &vcl) == 0)
+            fprintf(stderr, "[diag][class] codec=%d len=%zu ps=%d vcl=%d -> %s\n",
+                    c->codec_id, in_len, ps, vcl,
+                    (ps && !vcl) ? "csd" : "data");
+    }
     if (is_param_set(c->codec_id, in, in_len)) {
         if (c->csd_len + in_len <= sizeof(c->csd)) {
             memcpy(c->csd + c->csd_len, in, in_len);
