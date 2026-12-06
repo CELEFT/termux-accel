@@ -1,5 +1,9 @@
 # AV1 4K fails to decode through a VA-API → MediaCodec bridge (2K works, device supports 4K)
 
+> **RESOLVED 2026-12-06 11:38.** Root cause confirmed and fixed; see
+> "Resolution" at the end of this file. The report below is kept as the
+> evidence trail, exactly as it was written before the cause was known.
+
 Self-contained issue report. Everything below was measured; nothing is inferred
 unless it is under "Hypotheses".
 
@@ -376,3 +380,38 @@ static int mc_context_create(void **ctx_out, const struct accel_hello *hello)
 | `vaapi/tva_va.c` | the libva driver (client side) |
 | `include/accel.h` | wire protocol: `ACCEL_KIND_DECCFG`, `struct accel_dec_cfg` |
 | `doc/REVIEW-2026-12-06.md` | running log of measurements and corrections |
+
+
+---
+
+## Resolution (2026-12-06)
+
+The third configure came from the `sniff_codec()` branch, as suspected. It
+looked for an Annex-B start code inside the AV1 OBU payload; a 4K frame has
+more bytes than a 2K one, so it was more likely to contain `00 00 01`, and the
+byte after it then read as an H.264 or HEVC NAL type. That produced a
+"different codec" verdict and rebuilt the freshly configured AV1 decoder.
+`mc_configure()` restored `codec_id` from `declared_codec`, which is why the
+rebuild showed up as a third configure with identical parameters.
+
+Fix (`a554e7e`):
+
+* **A1** — sniff runs only when no DECCFG arrived, or when it declared
+  `ACCEL_CODEC_UNKNOWN`. An explicit declaration is authoritative.
+* **A2** — `mc_configure()` logs a caller tag and a sequence number, so a
+  rebuild names itself.
+* **A3** — AV1 / VP8 / VP9 payloads are submitted whole; they are no longer
+  scanned for start codes, which was also splitting OBUs into bogus units.
+* **A4** — the rebuild path stops and deletes only a non-NULL codec.
+
+Measured after the fix, all seven cases PASS with frames stored == synced ==
+VCL units:
+
+| Case | Frames |
+|---|---|
+| H.264 1280×720 / 810×1440 / 1282×722 | 90/90 each |
+| HEVC 2560×1440 / 3840×2160 | 30/30 each |
+| AV1 2560×1440 | **30/30** (was 27/30) |
+| AV1 3840×2160 | **30/30** (was 0) |
+
+AV1 2K improved as well: A3 stopped splitting its OBUs.
