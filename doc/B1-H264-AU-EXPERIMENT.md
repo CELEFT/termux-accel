@@ -339,3 +339,72 @@ B 组的合并单元**确实被分类为 data 并进入解码器**（`class(csd)
 
 七项 smoke 在分类器改动后全部通过（90/90 ×3、30/30 ×4，luma 非零）。
 `TVA_VA_DEPTH` 与 `TVA_VA_PS_FILE` 均为默认关闭的实验开关。
+
+---
+
+# 第四轮：SPS 字段隔离（2026-12-06 15:17）
+
+## 方法
+
+不写解析器，直接**正向构造变体参数集文件**，用 `TVA_VA_PS_FILE` 注入，
+其余一切不变（同一二进制、同一码流、同一 daemon、同一 PPS）。
+
+真实 SPS 头部 `67 42 c0 1f …`：字节 2 = constraint_set_flags，字节 3 = level_idc，
+单字节即可改，不引入 emulation-prevention 复杂度。
+
+## 结果
+
+| 实验 | flags | level | VUI | stored | VIDEO | exit |
+|---|---|---|---:|---:|---:|
+| R0 | 0xC0 | 31 | 真实 | **90** | 90 | 0 |
+| R1 | 0x00 | 31 | 真实 | **90** | 90 | 0 |
+| R2 | 0xC0 | 40 | 真实 | **90** | 90 | 0 |
+| R3 | 0x00 | 40 | 真实 | **90** | 90 | 0 |
+
+**constraint_set_flags 与 level_idc 均被排除。** R3 的这两个字段
+（`0x00` / `40`）与合成 SPS 完全相同，仍然 90/90。
+
+## 字段级 diff（合成 vs R3）
+
+解析两者 RBSP，以下字段**全部一致**：
+
+`profile_idc=66`、`constraint_set_flags=0x00`、`level_idc=40`、`sps_id=0`、
+`log2_max_frame_num_minus4=0`、`pic_order_cnt_type=2`、`max_num_ref_frames=3`、
+`gaps=0`、`pic_width_in_mbs_minus1=79`、`pic_height_in_map_units_minus1=44`、
+`frame_mbs_only=1`、`direct_8x8_inference=1`、`frame_cropping=0`、`vui_present=1`。
+
+**唯一差异在 VUI 的比特内容**：
+
+```
+合成: 67 42 00 28 d9 00 50 05 ba 10 00 00 03 00 10 00 00 03 03 28 40
+R3  : 67 42 00 28 d9 00 50 05 bb 01 10 00 00 03 00 10 00 00 03 03 c0 f1 83 24 80
+                                                             └──────────── 多出的字段
+```
+
+## 三种 VUI 状态的对照（同一路径）
+
+| VUI | 结果 |
+|---|---|
+| 无 VUI | **3 帧** |
+| 我们的最小 timing VUI | **3 帧** |
+| 真实 VUI | **90 帧** |
+
+**结论：决定因素是 VUI 的内容**，而当前手写的最小 VUI 不被该解码器接受。
+注意「无 VUI」同样失败，所以不能简单地靠省略 VUI 绕开。
+
+## 尚未完成
+
+- 未解码真实 VUI 的完整字段（`aspect_ratio` / `video_signal_type` /
+  `chroma_loc` / `bitstream_restriction` 等），因此不知道哪个字段是必需的。
+- 未实现 §6 要求的 level 推导与 constraint flags 按 profile 生成
+  （本轮已证明这两项不影响本用例，优先级应下调）。
+- 合成 SPS 路径**仍未达到 90/90**。
+
+## 下一步
+
+解码真实的 VUI 字段，逐项对照我们的最小 VUI，找出必需字段后按语义补全。
+若某些字段无法从 VA-API 获得，应按 H.264 语义省略而不是编造，
+并明确记录「该字段信息不足，无法恢复」。
+
+**参考**：真实 VUI 的尾部 `03 c0 f1 83 24 80` 形似 `bitstream_restriction` 段；
+`bb` 与我们的 `ba` 仅最低位不同，说明 VUI 起始标志之后立刻出现分歧。
