@@ -295,7 +295,8 @@ static int i420_to_nv12(const struct mc_ctx *c, const uint8_t *src, size_t len,
 }
 
 /* --------------------------------------------------------------- context - */
-static int mc_configure(struct mc_ctx *c, const struct accel_hello *hello)
+static int mc_configure(struct mc_ctx *c, const struct accel_hello *hello,
+                        const char *caller)
 {
     AMediaFormat *fmt = AMediaFormat_new();
     if (!fmt) {
@@ -329,9 +330,14 @@ static int mc_configure(struct mc_ctx *c, const struct accel_hello *hello)
      * "a codec was configured and produced nothing" are indistinguishable in
      * the daemon log without this, and that ambiguity cost two debugging
      * rounds.  It fires once or twice per session. */
-    fprintf(stderr, "[mc] configure: codec=%d mime=%s %dx%d declared=%dx%d\n",
-            c->codec_id, mc_mime(c->codec_id) ? mc_mime(c->codec_id) : "?",
-            c->w, c->h, c->declared_w, c->declared_h);
+    {
+        static int n_cfg;
+        fprintf(stderr,
+                "[mc] configure#%d caller=%s codec=%d mime=%s %dx%d declared=%dx%d\n",
+                ++n_cfg, caller ? caller : "?",
+                c->codec_id, mc_mime(c->codec_id) ? mc_mime(c->codec_id) : "?",
+                c->w, c->h, c->declared_w, c->declared_h);
+    }
 
     AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, mc_mime(c->codec_id));
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, c->w);
@@ -480,7 +486,7 @@ static int mc_context_create(void **ctx_out, const struct accel_hello *hello)
     c->color_format = -1;
     c->declared_codec = -1;
 
-    if (mc_configure(c, hello) < 0) {
+    if (mc_configure(c, hello, "context_create") < 0) {
         fprintf(stderr, "[mc] context creation FAILED (configure)\n");
         free(c);
         return -1;
@@ -605,7 +611,7 @@ static int mc_execute(void *ctx, accel_task_t *t)
                 c->csd_submitted = 0;
                 c->fmt_dirty = 1;
                 c->codec_id = new_codec;
-                if (mc_configure(c, NULL) < 0) {
+                if (mc_configure(c, NULL, "deccfg") < 0) {
                     c->failed = 1;
                     return -1;
                 }
@@ -656,14 +662,33 @@ static int mc_execute(void *ctx, accel_task_t *t)
 
     /* A codec that has not been told its MIME cannot have been configured.
      * Sniff from the first unit and reconfigure if the guess was wrong. */
-    if (!c->csd_submitted && c->csd_len == 0) {
+    /* A1: sniff may not override a codec the client explicitly declared.
+     *
+     * sniff_codec() looks for Annex-B start codes and reads a NAL header.  An
+     * AV1 OBU payload can contain 00 00 01 by chance - a 4K frame has more
+     * bytes and therefore more chances than a 2K one - and the byte after it
+     * then reads as an H.264 or HEVC NAL type.  The result is a "different
+     * codec" verdict, so the freshly built AV1 decoder was torn down and
+     * rebuilt.  mc_configure() then restored codec_id from declared_codec, so
+     * the rebuild is invisible in the log except as a third identical
+     * configure - exactly what was measured.
+     *
+     * The compatibility path is kept for clients that send no DECCFG, or that
+     * send ACCEL_CODEC_UNKNOWN and genuinely expect sniffing. */
+    if ((!c->cfg_seen || c->declared_codec < 0) &&
+        !c->csd_submitted && c->csd_len == 0) {
         int sniffed = sniff_codec(in, in_len);
         if (sniffed >= 0 && sniffed != c->codec_id) {
-            AMediaCodec_stop(c->codec);
-            AMediaCodec_delete(c->codec);
-            c->codec = NULL;
+            /* A4: the rebuild path must never dereference a NULL codec. */
+            if (c->codec) {
+                /* stop() before delete(): deleting a started codec races
+                 * Codec2's callback thread. */
+                AMediaCodec_stop(c->codec);
+                AMediaCodec_delete(c->codec);
+                c->codec = NULL;
+            }
             c->codec_id = sniffed;
-            if (mc_configure(c, NULL) < 0)
+            if (mc_configure(c, NULL, "first_unit_sniff") < 0)
                 { c->failed = 1; return -1; }
         }
     }

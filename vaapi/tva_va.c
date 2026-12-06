@@ -641,6 +641,13 @@ static int submit_picture(struct tva_va_driver *d, struct tva_va_context *c)
 
     const uint8_t *b = c->bs;
     size_t n = c->bs_len;
+    /* A3: AV1 / VP8 / VP9 are complete payloads, not Annex-B NAL streams.
+     * Scanning them for start codes is wrong twice over: an OBU can contain
+     * 00 00 01 by chance, which would split one picture into several bogus
+     * units, and nothing should ever prepend a start code to an OBU. */
+    if (!nal_codec)
+        return submit_unit(d, b, n, c->target, 0);
+
     size_t pos = find_start_code(b, n, 0);
 
     if (pos == (size_t)-1) {
