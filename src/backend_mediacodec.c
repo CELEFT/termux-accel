@@ -786,6 +786,20 @@ static int mc_poll_output(void *ctx, accel_task_t *t)
     ssize_t oi = AMediaCodec_dequeueOutputBuffer(c->codec, &info,
                                                  MC_OUTPUT_TIMEOUT_US);
 
+    {
+        /* Diagnostic, gated and off by default.  Distinguishes "the decoder
+         * produced nothing" from "the decoder produced and we dropped it":
+         * without this, a dequeue that keeps returning TRY_AGAIN_LATER is
+         * indistinguishable from a result we failed to forward. */
+        static int tr = -1;
+        if (tr < 0)
+            tr = getenv("TVA_MC_TRACE") ? 1 : 0;
+        if (tr)
+            fprintf(stderr, "[diag][mc-out] oi=%zd size=%d pts_us=%lld flags=0x%x\n",
+                    oi, (int)info.size, (long long)info.presentationTimeUs,
+                    (unsigned)info.flags);
+    }
+
     if (oi == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
         mc_apply_format(c);
         if (c->fmt_dirty)

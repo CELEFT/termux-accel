@@ -1669,6 +1669,20 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
     if (codec_of_profile(c->profile) == ACCEL_CODEC_H264 &&
         !c->ps_sent && c->have_pic && getenv("TVA_VA_SPS_SYNTH")) {
         uint8_t ps[512];
+        /* Diagnostic: the SPS we synthesise is only as correct as these
+         * fields.  If the decoder accepts input and emits almost nothing, the
+         * first thing to check is whether they match the stream actually
+         * being fed. */
+        DBG("sps inputs: profile=%d poc_type=%u log2fn=%u log2poc=%u nref=%u "
+            "w_mbs=%u h_mbs=%u entropy=%u",
+            (int)c->profile,
+            c->pic.seq_fields.bits.pic_order_cnt_type,
+            c->pic.seq_fields.bits.log2_max_frame_num_minus4,
+            c->pic.seq_fields.bits.log2_max_pic_order_cnt_lsb_minus4,
+            c->pic.num_ref_frames,
+            c->pic.picture_width_in_mbs_minus1,
+            c->pic.picture_height_in_mbs_minus1,
+            c->pic.pic_fields.bits.entropy_coding_mode_flag);
         size_t n = tva_h264_build_sps_pps(&c->pic, c->profile, ps, sizeof(ps));
         if (n > 0) {
             /* The backend classifies this submission by its first NAL and
