@@ -179,3 +179,59 @@ RESULT: PASS
 | PPS round-trip 解析测试 | **NOT IMPLEMENTED** |
 | `make check` 聚合入口 | **NOT IMPLEMENTED**（只加了 `make -C vaapi test-pps`） |
 | 真机 7 项回归 | 见下 |
+
+---
+
+# 第七轮：测试可信化与 picture 生命周期（2026-12-06 16:15）
+
+## 修正上一轮审查指出的问题
+
+### 1. 测试不再硬编码期望字节
+
+`vaapi/tva_h264_pps_test.c` 已重写：运行时打开 `testdata/h264_baseline.h264`，
+用边界安全的 Annex-B 迭代器提取真实 SPS/PPS，解析真实 PPS 取得 L0 字段值，
+再用该值调用生产构造器，与**码流里的 PPS 逐字节比较**。
+
+实测输出：
+
+```
+STREAM-HAS-SPS-PPS     PASS
+STREAM-PPS-PARSES      PASS  len=5 l0=2      ← l0 从码流解析而来
+PPS-BYTE-IDENTICAL     PASS  byte-identical to stream (5 bytes)
+PPS-L0-0-FIELD         PASS  l0 reads back 0
+PPS-L0-2-FIELD         PASS  l0 reads back 2
+```
+
+### 2. 弱断言已替换
+
+`PPS-L0-0` 不再用 `pps[1] != 0xcb`。现在对生成结果做 RBSP 解析，
+断言 L0 字段确实回读为 0 / 2。
+
+### 3. `find_pps` 越界已修
+
+旧的 `find_pps()` 在 `i+5+len` 处可能读到 `b[n]`。已替换为
+`next_nal()`：每次索引前检查剩余长度，支持 3/4 字节起始码，
+正确处理文件末尾最后一个 NAL 与紧随的起始码。
+
+### 4. picture 级 slice 参数不再跨帧残留
+
+`tva_BeginPicture()` 现在重置 `c->have_slice = 0`。
+理由：`VASliceParameterBufferH264` 是逐 picture 的；若某帧没有收到它，
+合成 PPS 会沿用上一帧的 `num_ref_idx`，正是 fail-closed 要防止的情形。
+
+`have_pic` **未重置**：`VAPictureParameterBufferH264` 可能对整段序列只提交一次，
+其实际提交频率尚未测量，贸然清零会破坏正常路径。
+
+## 仍未完成（审查指出的其余项）
+
+| 项 | 状态 |
+|---|---|
+| `have_pic` 的真实生命周期测量 | **NOT MEASURED** |
+| 多 slice 参数冲突检测 | **NOT IMPLEMENTED** |
+| 原始参数集完整性校验（PPS↔SPS 关联、多 PPS 冲突、截断检测） | **NOT IMPLEMENTED** |
+| builder 指针/容量入口校验 | **NOT IMPLEMENTED** |
+| 失败时不污染调用方缓冲区（先写临时缓冲） | **NOT IMPLEMENTED** |
+| `bw_ue()`/`bw_se()` 通用溢出保护 | **NOT IMPLEMENTED** |
+| PPS round-trip（构造→解析→字段全等） | 部分（L0 已覆盖） |
+| 根目录 `make check` 聚合入口 | **NOT IMPLEMENTED** |
+| slice header parser | **NOT IMPLEMENTED** |

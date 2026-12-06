@@ -1543,6 +1543,14 @@ static VAStatus tva_BeginPicture(VADriverContextP ctx, VAContextID id,
     c->have_target = 1;
     c->bs_len = 0;
     c->failed = 0;
+    /* Slice parameters belong to one picture.  Without this a picture that
+     * never received a VASliceParameterBufferH264 would inherit the previous
+     * picture's num_ref_idx values and the synthetic PPS would be built from
+     * data that describes a different picture - exactly what fail-closed is
+     * supposed to prevent.  have_pic is NOT cleared: VA-API clients may send
+     * the picture parameters once for a sequence, and that lifetime is not yet
+     * measured. */
+    c->have_slice = 0;
     struct tva_va_surface *s = surf_get(d, target);
     s->status = VASurfaceRendering;
     return VA_STATUS_SUCCESS;
