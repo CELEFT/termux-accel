@@ -1646,6 +1646,14 @@ static VAStatus tva_SyncSurface(VADriverContextP ctx, VASurfaceID sid)
     struct tva_va_surface *s = surf_get(d, sid);
     if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
 
+    /* A surface that already holds its picture IS synced.  Without this
+     * short-circuit, draining for one surface stores frames for others as it
+     * goes (their seqs match), and those surfaces then wait for a frame that
+     * has already been consumed - measured: 90 frames stored, the last three
+     * surfaces reporting "no frame arrived". */
+    if (s->status == VASurfaceReady)
+        return VA_STATUS_SUCCESS;
+
     if (s->enc_pending) {
         int ehit = 0;
         (void)drain_once(d, 1, s->enc_coded, &ehit, 2000);
