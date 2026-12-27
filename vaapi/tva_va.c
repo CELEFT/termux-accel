@@ -2589,6 +2589,18 @@ static VAStatus tva_SyncSurface(VADriverContextP ctx, VASurfaceID sid)
         return VA_STATUS_SUCCESS;
 
     if (s->enc_pending) {
+        /* The bitstream may already be here: backpressure while submitting
+         * later frames drains the downlink, and an encode result drained
+         * then was stored into its coded buffer without this surface being
+         * told.  Waiting for a result that has already been consumed times
+         * out on a picture that is actually finished (measured: 10 frames
+         * pass, 30 fail at the first vaSyncSurface). */
+        struct tva_va_buffer *cb = buf_get(d, s->enc_coded);
+        if (cb && cb->coded_valid) {
+            s->enc_pending = 0;
+            s->status = VASurfaceReady;
+            return VA_STATUS_SUCCESS;
+        }
         int ehit = 0;
         (void)drain_once(d, 1, s->enc_coded, &ehit, 2000);
         if (!ehit)

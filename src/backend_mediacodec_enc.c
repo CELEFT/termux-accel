@@ -285,6 +285,19 @@ static int menc_collect(struct menc_ctx *c, accel_task_t *t)
             return -1;
         }
 
+        /* A codec-config output buffer is SPS/PPS, not a picture.  It comes
+         * with presentationTimeUs 0, so it used to fall back to the in-flight
+         * seq and land in the coded buffer as if it were the first frame -
+         * the real frame's result then had no pending entry and was dropped
+         * (measured: 25 B codec-config first, 10799 B frame second, both
+         * seq=2).  The IDR already carries the parameter sets inline because
+         * configure asks for prepend-sps-pps-to-idr-frames, so dropping the
+         * separate copy loses nothing. */
+        if (bi.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG) {
+            AMediaCodec_releaseOutputBuffer(c->codec, (size_t)oi, false);
+            continue;
+        }
+
         if (bi.size > 0) {
             size_t cap = 0;
             uint8_t *src = AMediaCodec_getOutputBuffer(c->codec, (size_t)oi, &cap);

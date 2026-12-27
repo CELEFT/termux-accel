@@ -33,6 +33,18 @@ int main(int argc, char **argv)
     int frames = (argc > 1) ? atoi(argv[1]) : 10;
     unsigned int w = (argc > 2) ? (unsigned int)atoi(argv[2]) : 1280;
     unsigned int h = (argc > 3) ? (unsigned int)atoi(argv[3]) : 720;
+    /* Optional dump so an independent decoder can check the bitstream.
+     * Writing it is the whole point of the encode path: a stream that only
+     * vaSyncSurface accepts has not been shown to be decodable. */
+    const char *out_path = getenv("TVA_VA_ENC_SMOKE_OUT");
+    FILE *out = NULL;
+    if (out_path && *out_path) {
+        out = fopen(out_path, "wb");
+        if (!out) {
+            fprintf(stderr, "cannot open %s for writing\n", out_path);
+            return 2;
+        }
+    }
     /* H.264 counts in macroblocks, so a frame whose height is not a multiple
      * of 16 would make the slice parameters describe something else. */
     if (w % 16 || h % 16) {
@@ -223,6 +235,8 @@ int main(int argc, char **argv)
             size_t got = 0;
             for (int guard = 0; seg && guard < 64; guard++) {
                 got += seg->size;
+                if (out && seg->size && seg->buf)
+                    fwrite(seg->buf, 1, seg->size, out);
                 if (head_len < 6 && seg->size) {
                     const unsigned char *p = seg->buf;
                     for (size_t k = 0; k < seg->size && head_len < 6; k++)
@@ -239,6 +253,10 @@ int main(int argc, char **argv)
         }
     }
 
+    if (out) {
+        fclose(out);
+        printf("dumped     %s\n", out_path);
+    }
     printf("frames     %d/%d produced a bitstream, %zu bytes total\n",
            ok_frames, frames, total_bits);
     if (head_len) {
