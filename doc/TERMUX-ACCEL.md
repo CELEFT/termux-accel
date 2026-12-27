@@ -106,14 +106,13 @@ TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...
 | FFmpeg 第 4 帧停滞定位（第 8 章） | LOCATED：根因是合成 PPS 的 `num_ref_idx_l0_default_active_minus1`（见第 8 章）；现由 fail-closed + `TVA_VA_PS_FILE` / `TVA_VA_PS_L0` 覆盖 |
 | `have_pic` 生命周期实测 | MEASURED：ffmpeg H.264 每帧都 CreateBuffer + RenderPicture(picture)，90 帧各 90 次，不是只在首帧发一次 |
 | 多 slice 参数冲突拒绝 | NOT IMPLEMENTED |
-| `make check-vaapi` | NOT IMPLEMENTED |
+| `make check-vaapi` | IMPLEMENTED（聚合 `test-pps` / `test-av1` / `test-hevc` 三个无需设备的测试） |
 | HEVC 参数集合成器（VPS/SPS/PPS） | IMPLEMENTED + AUTOMATED TESTED（与 4 个真实 x265 码流逐字节一致；**未接入驱动**） |
 | AV1 sequence header 合成器 | IMPLEMENTED + AUTOMATED TESTED（与真实 4K 样本 17 字节一致；**未接入驱动**） |
 | HEVC 参数集直取（`TVA_VA_PS_FILE` 扫描 VPS/SPS/PPS 并在首帧前提交） | **IMPLEMENTED + DEVICE TESTED**：ffmpeg HEVC 2K 30/30、4K 30/30、720p 90/90；无 PS 文件时仍 0 帧（fail-closed） |
 | 参数集合成器的 extras 来源 | **NOT IMPLEMENTED** —— VA-API 不提供这些字段，驱动无缓存通路 |
 | VP8 / VP9 参数集合成 | NOT IMPLEMENTED |
 | slice header parser | NOT IMPLEMENTED |
-| HEVC/AV1/VP8/VP9 参数集合成 | NOT IMPLEMENTED |
 | 编码后端真机验证 | NOT IMPLEMENTED |
 | dma-buf / DRM PRIME / fence | NOT IMPLEMENTED |
 | 性能基准 | NOT RUN |

@@ -100,3 +100,8 @@ test-hevc: $(OBJ)/tva_hevc_ps.o
 	$(CC) $(CFLAGS) -o $(OBJ)/tva_hevc_ps_test tva_hevc_ps_test.c $(OBJ)/tva_hevc_ps.o $(LIBS)
 	$(OBJ)/tva_hevc_ps_test
 .PHONY: test-hevc
+
+# Every standalone check that needs no device.  A failing test stops the run.
+check-vaapi: test-pps test-av1 test-hevc
+	@echo "check-vaapi: all standalone tests passed"
+.PHONY: check-vaapi
