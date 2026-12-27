@@ -19,7 +19,8 @@ OBJ     := obj
 TARGET  := tva_drv_video.so
 OBJS    := $(OBJ)/tva_va.o $(OBJ)/tva_link.o $(OBJ)/tva_va_stubs.o \
            $(OBJ)/tva_h264_sps.o $(OBJ)/tva_vp8_frame.o \
-           $(OBJ)/tva_hevc_parse.o $(OBJ)/tva_hevc_ps.o $(OBJ)/tva.o
+           $(OBJ)/tva_hevc_parse.o $(OBJ)/tva_hevc_ps.o \
+           $(OBJ)/tva_av1_stream.o $(OBJ)/tva.o
 
 .PHONY: all check install smoke clean
 
@@ -36,6 +37,11 @@ $(OBJ)/tva.o: ../src/tva.c ../include/tva.h | $(OBJ)
 
 $(OBJ)/%.o: %.c tva_va.h ../include/tva.h ../include/accel.h | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+# Header-only dependencies the generic pattern cannot know about.  The AV1
+# stream mapper is pulled in by both the driver and its own test.
+$(OBJ)/tva_av1_stream.o: tva_av1_stream.h
+$(OBJ)/tva_va.o: tva_av1_stream.h
 
 $(TARGET): $(OBJS)
 	$(CC) -shared -o $@ $^ $(LDLIBS)
@@ -112,6 +118,15 @@ test-av1-frame: $(OBJ)/tva_av1_frame.o
 	$(OBJ)/tva_av1_frame_test
 .PHONY: test-av1-frame
 
+# AV1 IVF temporal-unit mapper.  In $(OBJS): the driver uses it to pick the
+# TU and the surface for each displayed frame.  The expected display mapping
+# comes from a reference parser; every TU is also checked against the IVF
+# records and against the mapper's own copy of the file.
+test-av1-stream: $(OBJ)/tva_av1_stream.o
+	$(CC) $(CFLAGS) -o $(OBJ)/tva_av1_stream_test tva_av1_stream_test.c $(OBJ)/tva_av1_stream.o $(LIBS)
+	$(OBJ)/tva_av1_stream_test
+.PHONY: test-av1-stream
+
 # HEVC VPS/SPS/PPS synthesiser.  Not part of $(OBJS): this round is a
 # standalone, independently verifiable module, not a driver integration.
 $(OBJ)/tva_hevc_ps.o: tva_hevc_ps.c tva_hevc_ps.h | $(OBJ)
@@ -145,6 +160,6 @@ test-hevc-parse: $(OBJ)/tva_hevc_parse.o $(OBJ)/tva_hevc_ps.o
 .PHONY: test-hevc-parse
 
 # Every standalone check that needs no device.  A failing test stops the run.
-check-vaapi: test-pps test-av1 test-av1-frame test-hevc test-hevc-parse test-vp8
+check-vaapi: test-pps test-av1 test-av1-frame test-av1-stream test-hevc test-hevc-parse test-vp8
 	@echo "check-vaapi: all standalone tests passed"
 .PHONY: check-vaapi

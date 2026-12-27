@@ -28,6 +28,7 @@
 #include "tva_va.h"
 #include "tva_vp8_frame.h"
 #include "tva_hevc_parse.h"
+#include "tva_av1_stream.h"
 
 /* The encoder parameter buffers are PER PROFILE: H.264's sequence parameter
  * buffer counts picture size in macroblocks, HEVC's counts luma samples.  Two
@@ -174,6 +175,23 @@ struct tva_va_context {
     /* HEVC: ffmpeg's picture buffer is kept so the synthesiser can be fed
      * what VA-API actually reported, and compared with the stream's SPS. */
     VAPictureParameterBufferHEVC hevc_pic;
+
+    /* AV1: ffmpeg submits one VA picture per CODED frame and never forwards
+     * the sequence header or the frame header.  The stream's own temporal
+     * units come from TVA_VA_PS_FILE (an AV1 IVF); one TU is submitted to
+     * MediaCodec per DISPLAYED frame, and each output is routed back to the
+     * surface of the coded frame that TU displays (tva_av1_stream.h). */
+    VADecPictureParameterBufferAV1 av1_pic;
+    int          have_av1_pic;
+    int          av1_pic_this;       /* picture parameters came with THIS picture */
+    VASliceParameterBufferAV1 av1_slice;
+    int          have_av1_slice;
+    struct tva_av1_stream *av1_stream;
+    int          av1_stream_tried;
+    const char  *av1_stream_why;
+    unsigned     av1_next_coded;     /* next coded frame ffmpeg must submit */
+    unsigned     av1_next_tu;        /* next temporal unit to feed MediaCodec */
+    VASurfaceID *av1_surface;        /* coded frame index -> its VA surface */
 
     /* ---- encoder state (entry == VAEntrypointEncSlice) ------------------ */
     VABufferID   pending_coded;   /* output buffer of the picture in flight */
@@ -1006,8 +1024,11 @@ static VAStatus tva_Terminate(VADriverContextP ctx)
         free(d->surf[i].mem);
     for (int i = 0; i < TVA_VA_MAX_BUFFERS; i++)
         free(d->buf[i].data);
-    for (int i = 0; i < TVA_VA_MAX_CONTEXTS; i++)
+    for (int i = 0; i < TVA_VA_MAX_CONTEXTS; i++) {
         free(d->ctx[i].bs);
+        free(d->ctx[i].av1_surface);
+        tva_av1_stream_free(d->ctx[i].av1_stream);
+    }
     free(d->scratch);
     tva_va_link_close(&d->link);
     free(d);
@@ -1170,6 +1191,8 @@ static VAStatus tva_DestroyContext(VADriverContextP ctx, VAContextID id)
     struct tva_va_context *x = ctx_get(d, id);
     if (!x) return VA_STATUS_ERROR_INVALID_CONTEXT;
     free(x->bs);
+    free(x->av1_surface);
+    tva_av1_stream_free(x->av1_stream);
     memset(x, 0, sizeof(*x));
     return VA_STATUS_SUCCESS;
 }
@@ -1606,6 +1629,8 @@ static VAStatus tva_BeginPicture(VADriverContextP ctx, VAContextID id,
     c->have_slice = 0;
     c->slice_conflict = 0;
     c->have_vp8_slice = 0;
+    c->av1_pic_this = 0;
+    c->have_av1_slice = 0;
     struct tva_va_surface *s = surf_get(d, target);
     s->status = VASurfaceRendering;
     return VA_STATUS_SUCCESS;
@@ -1643,7 +1668,19 @@ static VAStatus tva_RenderPicture(VADriverContextP ctx, VAContextID id,
         case VAPictureParameterBufferType:
             /* Keep the newest picture parameters; the SPS/PPS builder needs
              * them and ffmpeg supplies them in decoded form. */
-            if (b->size >= sizeof(VAPictureParameterBufferH264) &&
+            if ((c->profile == VAProfileAV1Profile0 ||
+                 c->profile == VAProfileAV1Profile1)) {
+                /* AV1 first: its picture buffer is larger than H.264's, so
+                 * the H.264 branch below would otherwise swallow it whole.
+                 * It is also the marker that distinguishes ffmpeg's AV1
+                 * path (which needs the IVF stream) from the smoke tool's
+                 * raw whole-TU submission (which must keep working). */
+                if (b->size >= sizeof(VADecPictureParameterBufferAV1)) {
+                    memcpy(&c->av1_pic, b->data, sizeof(c->av1_pic));
+                    c->have_av1_pic = 1;
+                    c->av1_pic_this = 1;
+                }
+            } else if (b->size >= sizeof(VAPictureParameterBufferH264) &&
                 c->profile != VAProfileHEVCMain &&
                 c->profile != VAProfileHEVCMain10) {
                 memcpy(&c->pic, b->data, sizeof(c->pic));
@@ -1663,7 +1700,13 @@ static VAStatus tva_RenderPicture(VADriverContextP ctx, VAContextID id,
             /* num_ref_idx_l0/l1 belong to the slice buffer, and its header
              * documents them as the PPS defaults when the override flag is
              * clear - which is exactly what the synthetic PPS has to carry. */
-            if (b->size >= sizeof(VASliceParameterBufferH264) &&
+            if ((c->profile == VAProfileAV1Profile0 ||
+                 c->profile == VAProfileAV1Profile1)) {
+                if (b->size >= sizeof(VASliceParameterBufferAV1)) {
+                    memcpy(&c->av1_slice, b->data, sizeof(c->av1_slice));
+                    c->have_av1_slice = 1;
+                }
+            } else if (b->size >= sizeof(VASliceParameterBufferH264) &&
                 c->profile != VAProfileHEVCMain &&
                 c->profile != VAProfileHEVCMain10) {
                 const VASliceParameterBufferH264 *sp = b->data;
@@ -2329,6 +2372,174 @@ static int ps_load_hevc_file(const char *path, uint8_t *out, size_t cap,
     return 0;
 }
 
+/* ---------------------------------------------------------------- AV1 ----
+ *
+ * ffmpeg's VA-API AV1 decoder submits ONE VA picture per CODED frame
+ * (including hidden frames) but no sequence header and no frame header, and
+ * it makes NO VA call at all for show_existing frames: it outputs a reference
+ * frame it decoded earlier.  This driver therefore does not try to rebuild
+ * the bitstream from the VA buffers.  TVA_VA_PS_FILE names the IVF being
+ * decoded; the parser (tva_av1_stream.c) gives the stream's own temporal
+ * units and, for each one, the coded frame it DISPLAYS.  Every TU is submitted
+ * whole - the approach the smoke tool proved at 30/30 and 60/60 - when the
+ * last coded frame of that TU has been submitted by ffmpeg, and MediaCodec's
+ * output is routed by seq to the VA surface of the displayed coded frame.
+ * That covers hidden frames displayed through show_existing, which ffmpeg
+ * will sync later.
+ */
+static VAStatus av1_picture_failed(struct tva_va_driver *d,
+                                   struct tva_va_context *c)
+{
+    struct tva_va_surface *s = surf_get(d, c->target);
+    if (s) s->status = VASurfaceSkipped;
+    c->failed = 1;
+    c->have_target = 0;
+    return VA_STATUS_ERROR_OPERATION_FAILED;
+}
+
+static VAStatus av1_decode_picture(struct tva_va_driver *d,
+                                   struct tva_va_context *c)
+{
+    struct tva_av1_stream *st;
+    unsigned i;
+
+    if (!c->av1_stream_tried) {
+        const char *psf = getenv("TVA_VA_PS_FILE");
+        c->av1_stream_tried = 1;
+        if (!psf || !psf[0]) {
+            c->av1_stream_why = "TVA_VA_PS_FILE is not set";
+            DBG("AV1_PS_FILE_MISSING: ffmpeg's AV1 path carries no sequence "
+                "header; set TVA_VA_PS_FILE to the IVF being decoded");
+        } else {
+            const char *why = NULL;
+            if (tva_av1_stream_load(psf, &c->av1_stream, &why) < 0) {
+                c->av1_stream_why = why ? why : "stream_load_failed";
+                DBG("AV1_PS_FILE_REFUSED: reason=%s path=%s",
+                    c->av1_stream_why, psf);
+            } else {
+                st = c->av1_stream;
+                c->av1_surface =
+                    calloc(st->n_coded, sizeof(*c->av1_surface));
+                if (!c->av1_surface) {
+                    c->av1_stream_why = "alloc_failed";
+                    DBG("AV1_STREAM_ALLOC_FAILED: %u coded frames",
+                        st->n_coded);
+                    tva_av1_stream_free(st);
+                    c->av1_stream = NULL;
+                } else {
+                    DBG("AV1 stream %s: %ux%u profile=%u, %u temporal units, "
+                        "%u coded frames", psf, st->width, st->height,
+                        st->profile, st->n_tu, st->n_coded);
+                }
+            }
+        }
+    }
+
+    st = c->av1_stream;
+    if (!st) {
+        DBG("AV1_PS_FILE_UNAVAILABLE: %s",
+            c->av1_stream_why ? c->av1_stream_why : "no stream");
+        return av1_picture_failed(d, c);
+    }
+
+    i = c->av1_next_coded;
+    if (i >= st->n_coded) {
+        DBG("AV1_PICTURE_EXTRA: ffmpeg submitted picture %u but the stream "
+            "has only %u coded frames", i, st->n_coded);
+        return av1_picture_failed(d, c);
+    }
+
+    /* The IVF and the stream ffmpeg is decoding must be the same stream.
+     * Compare what ffmpeg's VA picture says about this coded frame with the
+     * stream's own frame header; a mismatch would put frames on the wrong
+     * surfaces, which is worse than failing. */
+    if (c->av1_pic_this) {
+        const VADecPictureParameterBufferAV1 *p = &c->av1_pic;
+        const struct tva_av1_coded *cf = &st->coded[i];
+        int type_ok =
+            (unsigned)p->pic_info_fields.bits.frame_type ==
+            (unsigned)cf->frame_type;
+        if (p->pic_info_fields.bits.frame_type == 3 || cf->frame_type == 3)
+            type_ok = 1;      /* VA-API / ffmpeg may map SWITCH to INTER */
+        if (!type_ok ||
+            (unsigned)p->pic_info_fields.bits.show_frame !=
+                (unsigned)cf->show_frame ||
+            (unsigned)p->order_hint != (unsigned)cf->order_hint ||
+            (unsigned)p->frame_width_minus1 + 1 != st->width ||
+            (unsigned)p->frame_height_minus1 + 1 != st->height) {
+            DBG("AV1_STREAM_MISMATCH: picture %u VA[type=%u show=%u "
+                "order_hint=%u %ux%u] stream[type=%u show=%u order_hint=%u "
+                "%ux%u] (TVA_VA_PS_FILE is not this stream?)",
+                i, (unsigned)p->pic_info_fields.bits.frame_type,
+                (unsigned)p->pic_info_fields.bits.show_frame,
+                (unsigned)p->order_hint,
+                (unsigned)p->frame_width_minus1 + 1,
+                (unsigned)p->frame_height_minus1 + 1,
+                (unsigned)cf->frame_type, (unsigned)cf->show_frame,
+                (unsigned)cf->order_hint, st->width, st->height);
+            return av1_picture_failed(d, c);
+        }
+    }
+    c->av1_surface[i] = c->target;
+
+    /* Submit the TU once its last coded frame is in hand, then every
+     * following show_existing-only TU: ffmpeg makes no VA call for those, so
+     * this is the only place they can enter MediaCodec's queue.  Stop at the
+     * next TU that contains coded frames - ffmpeg has not submitted those
+     * pictures yet, so the surface its display needs may not exist. */
+    {
+        unsigned t = st->coded[i].tu;
+        if (st->tu[t].last_coded == (int)i) {
+            if (t != c->av1_next_tu) {
+                DBG("AV1_TU_ORDER: expected TU %u, coded frame %u belongs "
+                    "to TU %u", c->av1_next_tu, i, t);
+                return av1_picture_failed(d, c);
+            }
+            while (c->av1_next_tu < st->n_tu) {
+                const struct tva_av1_tu *cur = &st->tu[c->av1_next_tu];
+                int disp = cur->display_frame;
+                if (c->av1_next_tu != t && cur->first_coded >= 0)
+                    break;        /* needs pictures not submitted yet */
+                if (disp < 0 || (unsigned)disp >= st->n_coded ||
+                    c->av1_surface[disp] == 0) {
+                    DBG("AV1_SURFACE_NOT_READY: TU %u displays coded frame "
+                        "%d", c->av1_next_tu, disp);
+                    return av1_picture_failed(d, c);
+                }
+                if (submit_unit(d, cur->data, cur->len,
+                                c->av1_surface[disp], 0) < 0) {
+                    DBG("AV1_SUBMIT_FAILED: TU %u (%zu bytes)",
+                        c->av1_next_tu, cur->len);
+                    return av1_picture_failed(d, c);
+                }
+                DBG("AV1 TU %u -> coded %d surface %u (%zu bytes; coded "
+                    "%d..%d)", c->av1_next_tu, disp,
+                    c->av1_surface[disp], cur->len,
+                    cur->first_coded, cur->last_coded);
+                c->av1_next_tu++;
+            }
+        }
+    }
+
+    c->av1_next_coded = i + 1;
+    /* MediaCodec holds its tail until it is told the stream ended, and
+     * ffmpeg's VA-API path never sends the empty picture this driver treats
+     * as a flush.  Send EOS ourselves once the last coded picture has been
+     * accounted for (every TU is queued by then). */
+    if (c->av1_next_coded == st->n_coded && !c->eos_sent) {
+        if (dec_send_eos(d, c) < 0) {
+            DBG("AV1_EOS_FAILED");
+            return av1_picture_failed(d, c);
+        }
+        c->eos_sent = 1;
+        DBG("AV1: sent EOS after the last coded frame");
+    }
+    c->n_submitted++;
+    c->failed = 0;
+    c->have_target = 0;
+    return VA_STATUS_SUCCESS;
+}
+
 static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
 {
     struct tva_va_driver *d = D(ctx);
@@ -2376,6 +2587,14 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
         }
         c->dec_cfg_sent = 1;
     }
+
+    /* AV1: ffmpeg's VA buffers carry no sequence header, no frame header and
+     * no show_existing units at all, so the picture is driven from the
+     * stream's own TUs (TVA_VA_PS_FILE).  The marker is the AV1 picture
+     * parameter buffer: the smoke tool submits raw TUs with none of it and
+     * must stay on the pass-through path below. */
+    if (codec_of_profile(c->profile) == ACCEL_CODEC_AV1 && c->have_av1_pic)
+        return av1_decode_picture(d, c);
 
     /*
      * FFmpeg's VA-API path supplies H.264 picture/slice data but does not
