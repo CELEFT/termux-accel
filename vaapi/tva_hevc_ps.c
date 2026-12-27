@@ -118,8 +118,11 @@ static void bw_bit(struct bw *w, unsigned v)
 
 static void bw_bits(struct bw *w, unsigned v, int n)
 {
+    /* n may be larger than the 32 bits of v: the 35 reserved PTL bits are
+     * written with v = 0, and shifting by i >= 32 is undefined (UBSan finds
+     * it).  Bits above 31 of the value are zero. */
     for (int i = n - 1; i >= 0; i--)
-        bw_bit(w, (v >> i) & 1u);
+        bw_bit(w, i < 32 ? (v >> i) & 1u : 0u);
 }
 
 /* Exp-Golomb, ue(v). */

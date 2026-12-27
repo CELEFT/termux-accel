@@ -105,17 +105,18 @@ TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...
 | 不同 PPS ID 的自动化 fixture | AUTOMATED TESTED（PPS-ID-0/1/255、10 组往返、fixture 复现码流 PPS 逐字节一致；变异测试确认恒写 0 会被抓到。生产 builder 仍固定 pps_id=0/sps_id=0 —— VA-API 不提供 id） |
 | FFmpeg 第 4 帧停滞定位（第 8 章） | LOCATED：根因是合成 PPS 的 `num_ref_idx_l0_default_active_minus1`（见第 8 章）；现由 fail-closed + `TVA_VA_PS_FILE` / `TVA_VA_PS_L0` 覆盖 |
 | `have_pic` 生命周期实测 | MEASURED：ffmpeg H.264 每帧都 CreateBuffer + RenderPicture(picture)，90 帧各 90 次，不是只在首帧发一次 |
-| 多 slice 参数冲突拒绝 | NOT IMPLEMENTED |
-| `make check-vaapi` | IMPLEMENTED（聚合 `test-pps` / `test-av1` / `test-hevc` 三个无需设备的测试） |
-| HEVC 参数集合成器（VPS/SPS/PPS） | IMPLEMENTED + AUTOMATED TESTED（与 4 个真实 x265 码流逐字节一致；**未接入驱动**） |
+| 多 slice 参数冲突拒绝 | IMPLEMENTED + DEVICE TESTED（`tva_va_conflict_test` 的 conflict/same 两例 PASS，`make test-slice-conflict`） |
+| `make check-vaapi` | IMPLEMENTED（聚合 `test-pps` / `test-av1` / `test-hevc` / `test-hevc-parse` / `test-vp8` 五个无需设备的测试） |
+| HEVC 参数集合成器（VPS/SPS/PPS） | IMPLEMENTED + AUTOMATED TESTED（与 4 个真实 x265 码流逐字节一致）；**已接入驱动**：解析 `TVA_VA_PS_FILE` 得 extras 后合成并提交 |
 | AV1 sequence header 合成器 | IMPLEMENTED + AUTOMATED TESTED（与真实 4K 样本 17 字节一致；**未接入驱动**） |
 | HEVC 参数集直取（`TVA_VA_PS_FILE` 扫描 VPS/SPS/PPS 并在首帧前提交） | **IMPLEMENTED + DEVICE TESTED**：ffmpeg HEVC 2K 30/30、4K 30/30、720p 90/90；无 PS 文件时仍 0 帧（fail-closed） |
-| 参数集合成器的 extras 来源 | **NOT IMPLEMENTED** —— VA-API 不提供这些字段，驱动无缓存通路 |
-| VP8 / VP9 参数集合成 | NOT IMPLEMENTED |
+| 参数集合成器的 extras 来源 | IMPLEMENTED（`vaapi/tva_hevc_parse.c`：从流自身 VPS/SPS/PPS 解析出全部 extras，并用“重建必须逐字节一致”自校验；无 PS 文件时仍无来源） |
+| VP9（VA-API，ffmpeg 路径） | DEVICE TESTED：ffmpeg stored=90；smoke 90/90（无需改驱动） |
+| VP8 帧前缀重建（`tva_vp8_frame.c`） | IMPLEMENTED + DEVICE TESTED：ffmpeg VP8 stored=90（此前 0）；前缀与整帧对 90 帧逐字节一致；smoke 走整帧透传仍 90/90 |
 | slice header parser | NOT IMPLEMENTED |
-| 编码后端真机验证 | NOT IMPLEMENTED |
+| 编码后端真机验证 | **IMPLEMENTED + DEVICE TESTED**：`tva_va_enc_smoke 30 1280 720` 30/30 帧、40118 B；独立 ffmpeg 解回 1280x720、frame=30（需 daemon 启动时设 `TERMUX_ACCEL_VENC_BACKEND=venc.mediacodec`） |
 | dma-buf / DRM PRIME / fence | NOT IMPLEMENTED |
-| 性能基准 | NOT RUN |
+| 性能基准 | IMPLEMENTED（`scripts/bench-vaapi.sh`）：H.264 720p ~92 fps、HEVC 2K ~46 fps、HEVC 4K ~41 fps（单次）、AV1 4K 真实视频 ~46 fps、VP9 720p ~96 fps、VP8 640x480 ~209 fps（smoke 全帧 sync、含 IPC 往返） |
 
 截断检测的实测依据（`ce8d99a` 提交记录，2026-12-06）：1.2 MB 的流（参数集在开头）
 90/90；38 B 的提取文件 90/90；只有一条跨窗口边界 NAL 的 fixture 被
