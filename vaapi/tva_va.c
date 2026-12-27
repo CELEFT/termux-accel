@@ -1150,8 +1150,18 @@ static VAStatus tva_QueryConfigAttributes(VADriverContextP ctx, VAConfigID id,
     if (!c) return VA_STATUS_ERROR_INVALID_CONFIG;
     if (profile) *profile = c->profile;
     if (entry)   *entry   = c->entry;
-    if (num)     *num     = 0;
-    (void)list;
+    if (!num) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    /* The caller sizes the array from vaMaxNumConfigAttributes() and passes
+     * the count uninitialised (libva does not preset it); report the one
+     * attribute every config has: the RT format.  Chrome refuses a profile
+     * whose config reports no RTFormat at all (FillProfileInfo_Locked). */
+    int n = 0;
+    if (list) {
+        list[n].type  = VAConfigAttribRTFormat;
+        list[n].value = VA_RT_FORMAT_YUV420;
+        n++;
+    }
+    *num = n;
     return VA_STATUS_SUCCESS;
 }
 
@@ -1297,6 +1307,7 @@ static VAStatus tva_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID cfg,
 {
     (void)ctx; (void)cfg;
     if (!num) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    DBG("QuerySurfaceAttributes list=%p in_num=%u", (void *)list, *num);
     static const unsigned int supported[] = {
         VASurfaceAttribPixelFormat, VASurfaceAttribMinWidth,
         VASurfaceAttribMaxWidth, VASurfaceAttribMinHeight,
@@ -1331,6 +1342,7 @@ static VAStatus tva_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID cfg,
         n++;
     }
     *num = n;
+    DBG("QuerySurfaceAttributes -> %u", *num);
     return VA_STATUS_SUCCESS;
 }
 
