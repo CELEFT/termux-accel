@@ -220,8 +220,11 @@ AV1 仍然走不通：ffmpeg 的 VA-API AV1 路径只交 per-tile 数据（不�
   独立 ffmpeg 解回 1280x720、frame=30。修复了 CODEC_CONFIG 结果被当成首帧、
   以及提前 drain 的 coded buffer 未被 SyncSurface 识别两个问题。
 - **性能基准**：`scripts/bench-vaapi.sh`。
-- **AV1 frame header 合成器**：176/176 帧逐字节一致，但接入驱动缺
-  `refresh_frame_flags` 等字段，尚未集成。
+- **AV1**：frame header 合成器 176/176 帧逐字节一致，**但仍未接入驱动**（缺
+  `refresh_frame_flags` 等）。实际让 ffmpeg AV1 出帧的是另一条路：
+  `TVA_VA_PS_FILE=<正在解码的 IVF>`，驱动从 IVF 取整个 temporal unit 提交，
+  按 show_existing 映射输出到表面（`tva_av1_stream.c`）——ffmpeg AV1 2K 30 帧、
+  4K 真实视频 60 帧。
 
 仍缺：dma-buf/DRM PRIME（需原生侧 AHardwareBuffer + fd 下发协议）、AV1 驱动集成、
 VP8/VP9 参数集合成器（不需要：VA 路径直接通）。
