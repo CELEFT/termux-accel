@@ -101,6 +101,17 @@ test-av1: $(OBJ)/tva_av1_obu.o
 	$(OBJ)/tva_av1_obu_test
 .PHONY: test-av1
 
+# AV1 frame header synthesiser.  Standalone module, not yet in $(OBJS).
+$(OBJ)/tva_av1_frame.o: tva_av1_frame.c tva_av1_frame.h tva_av1_obu.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+# Expected bytes are parsed out of the sample at run time: the sequence
+# header, every OBU_FRAME frame header and the tile group boundary.
+test-av1-frame: $(OBJ)/tva_av1_frame.o
+	$(CC) $(CFLAGS) -o $(OBJ)/tva_av1_frame_test tva_av1_frame_test.c $(OBJ)/tva_av1_frame.o $(LIBS)
+	$(OBJ)/tva_av1_frame_test
+.PHONY: test-av1-frame
+
 # HEVC VPS/SPS/PPS synthesiser.  Not part of $(OBJS): this round is a
 # standalone, independently verifiable module, not a driver integration.
 $(OBJ)/tva_hevc_ps.o: tva_hevc_ps.c tva_hevc_ps.h | $(OBJ)
@@ -134,6 +145,6 @@ test-hevc-parse: $(OBJ)/tva_hevc_parse.o $(OBJ)/tva_hevc_ps.o
 .PHONY: test-hevc-parse
 
 # Every standalone check that needs no device.  A failing test stops the run.
-check-vaapi: test-pps test-av1 test-hevc test-hevc-parse test-vp8
+check-vaapi: test-pps test-av1 test-av1-frame test-hevc test-hevc-parse test-vp8
 	@echo "check-vaapi: all standalone tests passed"
 .PHONY: check-vaapi
