@@ -26,6 +26,8 @@
 #define _GNU_SOURCE
 #endif
 #include "tva_va.h"
+#include "tva_vp8_frame.h"
+#include "tva_hevc_parse.h"
 
 /* The encoder parameter buffers are PER PROFILE: H.264's sequence parameter
  * buffer counts picture size in macroblocks, HEVC's counts luma samples.  Two
@@ -162,6 +164,16 @@ struct tva_va_context {
     int          slice_ref_l0, slice_ref_l1;
     int          slice_conflict;
     int          ps_sent;
+
+    /* VP8: ffmpeg hands over the frame data without the frame tag and the
+     * key-frame header; these two VA buffers let the driver rebuild them. */
+    VAPictureParameterBufferVP8 vp8_pic;
+    VASliceParameterBufferVP8   vp8_slice;
+    int          have_vp8_pic, have_vp8_slice;
+
+    /* HEVC: ffmpeg's picture buffer is kept so the synthesiser can be fed
+     * what VA-API actually reported, and compared with the stream's SPS. */
+    VAPictureParameterBufferHEVC hevc_pic;
 
     /* ---- encoder state (entry == VAEntrypointEncSlice) ------------------ */
     VABufferID   pending_coded;   /* output buffer of the picture in flight */
@@ -651,6 +663,41 @@ static int submit_picture(struct tva_va_driver *d, struct tva_va_context *c)
 
     const uint8_t *b = c->bs;
     size_t n = c->bs_len;
+    if (vcodec == ACCEL_CODEC_VP8 && c->have_vp8_pic && c->have_vp8_slice) {
+        /* ffmpeg's VP8 VA-API path starts the slice data at the uncompressed
+         * data chunk: no frame tag, no key-frame start code, no dimensions.
+         * MediaCodec answers a frame without them with zero output.
+         *
+         * A client that submits no slice-parameter buffer (tva_va_smoke
+         * feeds whole IVF frames) has the prefix already and must not have
+         * the builder applied to it - that path falls through to the raw
+         * submit below. */
+        if (c->bs_len != c->vp8_slice.slice_data_size) {
+            DBG("VP8: slice data %zu B != slice_data_size %u",
+                c->bs_len, (unsigned)c->vp8_slice.slice_data_size);
+            return -1;
+        }
+        tva_vp8_frame_extras ex;
+        memset(&ex, 0, sizeof ex);
+        /* VA-API has no show_frame field; every picture ffmpeg submits here
+         * is a frame to display.  No upscaling is signalled either. */
+        ex.show_frame = 1;
+        size_t cap = TVA_VP8_PREFIX_MAX + c->bs_len;
+        uint8_t *frame = malloc(cap);
+        if (!frame)
+            return -1;
+        size_t fn = tva_vp8_build_frame(&c->vp8_pic, &c->vp8_slice, &ex,
+                                        c->bs, c->bs_len, frame, cap);
+        if (!fn) {
+            DBG("VP8 frame rebuild refused: slice data %zu B, slice_data_size %u",
+                c->bs_len, (unsigned)c->vp8_slice.slice_data_size);
+            free(frame);
+            return -1;
+        }
+        int rc = submit_unit(d, frame, fn, c->target, 0);
+        free(frame);
+        return rc;
+    }
     /* A3: AV1 / VP8 / VP9 are complete payloads, not Annex-B NAL streams.
      * Scanning them for start codes is wrong twice over: an OBU can contain
      * 00 00 01 by chance, which would split one picture into several bogus
@@ -1558,6 +1605,7 @@ static VAStatus tva_BeginPicture(VADriverContextP ctx, VAContextID id,
      * measured. */
     c->have_slice = 0;
     c->slice_conflict = 0;
+    c->have_vp8_slice = 0;
     struct tva_va_surface *s = surf_get(d, target);
     s->status = VASurfaceRendering;
     return VA_STATUS_SUCCESS;
@@ -1603,9 +1651,12 @@ static VAStatus tva_RenderPicture(VADriverContextP ctx, VAContextID id,
             } else if ((c->profile == VAProfileHEVCMain ||
                         c->profile == VAProfileHEVCMain10) &&
                        b->size >= sizeof(VAPictureParameterBufferHEVC)) {
-                /* Only the fact that picture parameters arrived is used
-                 * here; the HEVC struct itself is not read. */
+                memcpy(&c->hevc_pic, b->data, sizeof(c->hevc_pic));
                 c->have_pic = 1;
+            } else if (c->profile == VAProfileVP8Version0_3 &&
+                       b->size >= sizeof(VAPictureParameterBufferVP8)) {
+                memcpy(&c->vp8_pic, b->data, sizeof(c->vp8_pic));
+                c->have_vp8_pic = 1;
             }
             break;
         case VASliceParameterBufferType:
@@ -1625,6 +1676,10 @@ static VAStatus tva_RenderPicture(VADriverContextP ctx, VAContextID id,
                 }
                 memcpy(&c->slice, b->data, sizeof(c->slice));
                 c->have_slice = 1;
+            } else if (c->profile == VAProfileVP8Version0_3 &&
+                       b->size >= sizeof(VASliceParameterBufferVP8)) {
+                memcpy(&c->vp8_slice, b->data, sizeof(c->vp8_slice));
+                c->have_vp8_slice = 1;
             }
             break;
         case VASliceDataBufferType:
@@ -2544,14 +2599,53 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
         !c->ps_sent && c->have_pic) {
         const char *psf = getenv("TVA_VA_PS_FILE");
         if (psf && psf[0]) {
-            uint8_t ps[4096];
+            uint8_t ps[512];
             size_t n = 0;
             const char *why = NULL;
-            if (ps_load_hevc_file(psf, ps, sizeof(ps), &n, &why) < 0) {
-                DBG("HEVC_PS_FILE_REFUSED: reason=%s path=%s", why, psf);
-                c->failed = 1;
-                c->have_target = 0;
-                return VA_STATUS_ERROR_OPERATION_FAILED;
+            /* Preferred: parse the stream's own VPS/SPS/PPS into the
+             * synthesiser's inputs and build them again.  The parser only
+             * reports success after the builder reproduces the stream's
+             * bytes exactly, so a success here is already a checked one. */
+            tva_hevc_ps_source src;
+            if (tva_hevc_parse_ps_file(psf, &src, &why) == 0) {
+                n = tva_hevc_build_ps(&src.pic, &src.extras, src.profile,
+                                      ps, sizeof ps);
+                if (n == 0) {
+                    DBG("HEVC_PS_BUILD_REFUSED: parsed but the builder rejected "
+                        "the inputs (path=%s)", psf);
+                    c->failed = 1;
+                    c->have_target = 0;
+                    return VA_STATUS_ERROR_OPERATION_FAILED;
+                }
+                /* What VA-API reports for the picture must agree with the
+                 * stream's declaration in every field the builder reads -
+                 * the H.264 reference-list default taught that lesson.  A
+                 * mismatch is reported; the bitstream we submit is the
+                 * stream's own view, so the decoder sees the truth. */
+                uint8_t va_ps[512];
+                size_t vn = tva_hevc_build_ps(&c->hevc_pic, &src.extras,
+                                              src.profile, va_ps, sizeof va_ps);
+                if (vn != n || memcmp(va_ps, ps, n) != 0)
+                    DBG("HEVC_VA_PIC_DIFFERS: VA-reported picture parameters "
+                        "build %zu B vs the parsed stream %zu B (using parsed)",
+                        vn, n);
+                DBG("HEVC parameter sets synthesised from %s (%zu bytes)",
+                    psf, n);
+            } else {
+                /* Streams outside the synthesiser's shapes (tiles, RPS
+                 * tables, ...) still pass through raw when the file has a
+                 * well-formed VPS/SPS/PPS. */
+                const char *raw_why = NULL;
+                if (ps_load_hevc_file(psf, ps, sizeof(ps), &n, &raw_why) < 0) {
+                    DBG("HEVC_PS_FILE_REFUSED: reason=%s path=%s "
+                        "(synthesis: %s)",
+                        raw_why, psf, why ? why : "refused");
+                    c->failed = 1;
+                    c->have_target = 0;
+                    return VA_STATUS_ERROR_OPERATION_FAILED;
+                }
+                DBG("HEVC parameter sets taken raw from %s (%zu bytes; "
+                    "synthesis refused: %s)", psf, n, why ? why : "?");
             }
             if (submit_unit(d, ps, n, c->target, 0) < 0) {
                 c->failed = 1;

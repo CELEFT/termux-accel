@@ -18,7 +18,8 @@ DRVDIR  ?= /usr/lib/$(shell $(CC) -dumpmachine)/dri
 OBJ     := obj
 TARGET  := tva_drv_video.so
 OBJS    := $(OBJ)/tva_va.o $(OBJ)/tva_link.o $(OBJ)/tva_va_stubs.o \
-           $(OBJ)/tva_h264_sps.o $(OBJ)/tva.o
+           $(OBJ)/tva_h264_sps.o $(OBJ)/tva_vp8_frame.o \
+           $(OBJ)/tva_hevc_parse.o $(OBJ)/tva_hevc_ps.o $(OBJ)/tva.o
 
 .PHONY: all check install smoke clean
 
@@ -112,7 +113,27 @@ test-hevc: $(OBJ)/tva_hevc_ps.o
 	$(OBJ)/tva_hevc_ps_test
 .PHONY: test-hevc
 
+# VP8 frame-prefix reconstruction.  In $(OBJS) since the driver uses it.
+$(OBJ)/tva_vp8_frame.o: tva_vp8_frame.c tva_vp8_frame.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+test-vp8: $(OBJ)/tva_vp8_frame.o
+	$(CC) $(CFLAGS) -o $(OBJ)/tva_vp8_frame_test tva_vp8_frame_test.c $(OBJ)/tva_vp8_frame.o $(LIBS)
+	$(OBJ)/tva_vp8_frame_test
+.PHONY: test-vp8
+
+# HEVC parameter-set parser: turns a stream's own VPS/SPS/PPS into the
+# synthesiser's inputs and proves the rebuild is byte-exact.
+$(OBJ)/tva_hevc_parse.o: tva_hevc_parse.c tva_hevc_parse.h tva_hevc_ps.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+test-hevc-parse: $(OBJ)/tva_hevc_parse.o $(OBJ)/tva_hevc_ps.o
+	$(CC) $(CFLAGS) -o $(OBJ)/tva_hevc_parse_test tva_hevc_parse_test.c \
+	    $(OBJ)/tva_hevc_parse.o $(OBJ)/tva_hevc_ps.o $(LIBS)
+	$(OBJ)/tva_hevc_parse_test
+.PHONY: test-hevc-parse
+
 # Every standalone check that needs no device.  A failing test stops the run.
-check-vaapi: test-pps test-av1 test-hevc
+check-vaapi: test-pps test-av1 test-hevc test-hevc-parse test-vp8
 	@echo "check-vaapi: all standalone tests passed"
 .PHONY: check-vaapi
