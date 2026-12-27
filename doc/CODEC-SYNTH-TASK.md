@@ -201,3 +201,27 @@ H.264、AV1、HEVC 三个合成器都已写出，且都能**与真实编码器�
 
 AV1 仍然走不通：ffmpeg 的 VA-API AV1 路径只交 per-tile 数据（不含 frame header），
 需要完整 AV1 frame header 合成器才能接 MediaCodec，本轮未做。
+
+
+---
+
+## 13. 本轮（2026-12-27）的其它进展
+
+- **VP9**：ffmpeg VA-API 路径本来就通（stored frame 90），此前从未测过；已实测并记录。
+- **VP8**：`tva_vp8_frame.c` 从 `VAPictureParameterBufferVP8` /
+  `VASliceParameterBufferVP8` 重建 frame tag、key-frame 起始码与宽高，接入驱动后
+  ffmpeg VP8 从 0 帧变为 90 帧（前缀/整帧 90 帧逐字节一致）；smoke 的整帧透传路径不变。
+- **HEVC 合成器接入**：`tva_hevc_parse.c` 从 `TVA_VA_PS_FILE` 解析出 extras，
+  驱动改为 parse → `tva_hevc_build_ps` → 提交，并与 VA 报告的 picture 参数比对
+  （三种真实流无差异，ffmpeg 仍 30/30/90 帧）。保留原始扫描作为合成器无法表达形状的兜底。
+- **多 slice 参数冲突**：同一 picture 的两个 slice 参数 l0/l1 不一致时拒绝
+  （`tva_va_conflict_test`，`make test-slice-conflict`）。
+- **编码后端**：真机验证通过。`tva_va_enc_smoke 30 1280 720` → 30/30 帧、40118 B，
+  独立 ffmpeg 解回 1280x720、frame=30。修复了 CODEC_CONFIG 结果被当成首帧、
+  以及提前 drain 的 coded buffer 未被 SyncSurface 识别两个问题。
+- **性能基准**：`scripts/bench-vaapi.sh`。
+- **AV1 frame header 合成器**：176/176 帧逐字节一致，但接入驱动缺
+  `refresh_frame_flags` 等字段，尚未集成。
+
+仍缺：dma-buf/DRM PRIME（需原生侧 AHardwareBuffer + fd 下发协议）、AV1 驱动集成、
+VP8/VP9 参数集合成器（不需要：VA 路径直接通）。

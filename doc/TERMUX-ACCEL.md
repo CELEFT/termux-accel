@@ -109,6 +109,7 @@ TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...
 | `make check-vaapi` | IMPLEMENTED（聚合 `test-pps` / `test-av1` / `test-hevc` / `test-hevc-parse` / `test-vp8` 五个无需设备的测试） |
 | HEVC 参数集合成器（VPS/SPS/PPS） | IMPLEMENTED + AUTOMATED TESTED（与 4 个真实 x265 码流逐字节一致）；**已接入驱动**：解析 `TVA_VA_PS_FILE` 得 extras 后合成并提交 |
 | AV1 sequence header 合成器 | IMPLEMENTED + AUTOMATED TESTED（与真实 4K 样本 17 字节一致；**未接入驱动**） |
+| AV1 frame header 合成器 | IMPLEMENTED + AUTOMATED TESTED（样本 62/62 编码帧、13 条生成流 176/176 帧逐字节一致）；**未接入驱动**：VA-API 不提供 `refresh_frame_flags` / `RefOrderHint[8]` |
 | HEVC 参数集直取（`TVA_VA_PS_FILE` 扫描 VPS/SPS/PPS 并在首帧前提交） | **IMPLEMENTED + DEVICE TESTED**：ffmpeg HEVC 2K 30/30、4K 30/30、720p 90/90；无 PS 文件时仍 0 帧（fail-closed） |
 | 参数集合成器的 extras 来源 | IMPLEMENTED（`vaapi/tva_hevc_parse.c`：从流自身 VPS/SPS/PPS 解析出全部 extras，并用“重建必须逐字节一致”自校验；无 PS 文件时仍无来源） |
 | VP9（VA-API，ffmpeg 路径） | DEVICE TESTED：ffmpeg stored=90；smoke 90/90（无需改驱动） |
@@ -1434,8 +1435,12 @@ daemon: 入队 3 · 真实出帧 0 · session end: 0 results (0 B)
 `TVA_VA_PS_FILE=<含 VPS/SPS/PPS 的 HEVC 文件>` 时扫描并取用真实参数集
 （不做合成，避免 VA-API 缺失字段的问题），在首个 slice 前作为 CSD 提交：
 ffmpeg HEVC 2K/4K 各 30/30、720p 90/90。无该环境变量时行为不变（fail-closed，0 帧）。
-AV1 仍缺：ffmpeg 的 VA-API AV1 路径只交 per-tile 数据（不含 frame header），
-要补齐需要完整 AV1 frame header 合成器，不在本轮范围。
+AV1（2026-12-27 晚更新）：frame header 合成器已实现（`tva_av1_frame.c`，样本/生成流
+176/176 帧逐字节一致），但**未接入驱动**——VA-API 的 picture buffer 不提供
+`refresh_frame_flags`，也不提供 `RefOrderHint[8]`、`tile_size_bytes_minus_1`、
+`tg_start/tg_end`。没有这些字段 MediaCodec 的参考帧槽会漂移。ffmpeg AV1 路径
+目前仍为 0 帧。可选路线：延迟一帧、用下一帧的 `ref_frame_map` 反推上一帧的
+refresh flags；或从能看到完整 OBU 的路径捕获；或扩展 ABI（本轮未做）。
 
 `VAPictureParameterBufferHEVC` 内嵌了 SPS/PPS 等价字段，技术上可行；
 AV1 可从 `VADecPictureParameterBufferAV1` 重建 sequence header。
