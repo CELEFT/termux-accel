@@ -13,11 +13,12 @@
  * socket.
  *
  * Usage:
- *   tva_va_smoke <stream> <width> <height> [h264|hevc|av1]
+ *   tva_va_smoke <stream> <width> <height> [h264|hevc|av1|vp8|vp9]
  *
  * h264/hevc take an Annex-B elementary stream and are split on start codes.
- * av1 has no start codes at all - a temporal unit is a run of OBUs - so it
- * takes an IVF file and each frame becomes exactly one submission.
+ * av1/vp8/vp9 have no start codes at all - a temporal unit is a run of OBUs
+ * or one compressed frame - so they take an IVF file and each frame becomes
+ * exactly one submission.
  *
  * Exit: 0 a frame was read back, 1 it was not, 2 setup failed.
  */
@@ -96,7 +97,7 @@ int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc < 4) {
-        fprintf(stderr, "usage: %s <stream> <width> <height> [h264|hevc|av1]\n",
+        fprintf(stderr, "usage: %s <stream> <width> <height> [h264|hevc|av1|vp8|vp9]\n",
                 argv[0]);
         return 2;
     }
@@ -105,8 +106,13 @@ int main(int argc, char **argv)
     unsigned int h = (unsigned int)atoi(argv[3]);
     int hevc = (argc > 4 && !strcmp(argv[4], "hevc"));
     int av1  = (argc > 4 && !strcmp(argv[4], "av1"));
+    int vp8  = (argc > 4 && !strcmp(argv[4], "vp8"));
+    int vp9  = (argc > 4 && !strcmp(argv[4], "vp9"));
+    int ivf  = av1 || vp8 || vp9;
     VAProfile profile = av1 ? VAProfileAV1Profile0
-                            : (hevc ? VAProfileHEVCMain : VAProfileH264High);
+                      : vp8 ? VAProfileVP8Version0_3
+                      : vp9 ? VAProfileVP9Profile0
+                      : (hevc ? VAProfileHEVCMain : VAProfileH264High);
 
     size_t n = 0;
     unsigned char *buf = slurp(path, &n);
@@ -115,9 +121,10 @@ int main(int argc, char **argv)
     struct unit *unit = NULL;
     size_t nunits = 0, cap = 0;
 
-    if (av1) {
+    if (ivf) {
         if (n < 32 || memcmp(buf, "DKIF", 4)) {
-            fprintf(stderr, "av1 expects an IVF file (no DKIF signature)\n");
+            fprintf(stderr, "%s expects an IVF file (no DKIF signature)\n",
+                    argv[4]);
             return 2;
         }
         size_t p = 32;
@@ -200,7 +207,7 @@ int main(int argc, char **argv)
 
     for (size_t i = 0; i < nunits; i++) {
         VASurfaceID s = surf[i % NSURF];
-        int is_pic = av1 ? 1 : has_vcl(buf + unit[i].off, unit[i].len, hevc);
+        int is_pic = ivf ? 1 : has_vcl(buf + unit[i].off, unit[i].len, hevc);
 
         VABufferID b = VA_INVALID_ID;
         st = vaCreateBuffer(dpy, ctx, VASliceDataBufferType,

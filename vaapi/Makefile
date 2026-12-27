@@ -67,6 +67,17 @@ $(ENCSMOKE): tva_va_enc_smoke.c
 
 smoke: $(SMOKE) $(ENCSMOKE)
 
+# Device test for the multi-slice reference-list conflict refusal.  Needs a
+# running daemon, an X display and TVA_VA_SPS_SYNTH=1, so it is NOT part of
+# check-vaapi (which must stay device-free).
+$(OBJ)/tva_va_conflict_test: tva_va_conflict_test.c | $(OBJ)
+	$(CC) -O2 -Wall -Wextra -std=c11 -o $@ $< -lva -lva-x11 -lX11
+
+test-slice-conflict: $(OBJ)/tva_va_conflict_test
+	TVA_VA_SPS_SYNTH=1 $(OBJ)/tva_va_conflict_test conflict
+	TVA_VA_SPS_SYNTH=1 $(OBJ)/tva_va_conflict_test same
+.PHONY: test-slice-conflict
+
 clean:
 	rm -rf $(OBJ) $(TARGET) $(SMOKE) $(ENCSMOKE)
 

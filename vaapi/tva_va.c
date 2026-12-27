@@ -155,6 +155,12 @@ struct tva_va_context {
     int          have_pic;
     VASliceParameterBufferH264   slice;
     int          have_slice;
+    /* Two slice parameter buffers of one picture may disagree about the
+     * reference-list defaults the synthetic PPS would carry.  Record the
+     * first slice's values and a sticky conflict flag rather than silently
+     * letting the last slice win. */
+    int          slice_ref_l0, slice_ref_l1;
+    int          slice_conflict;
     int          ps_sent;
 
     /* ---- encoder state (entry == VAEntrypointEncSlice) ------------------ */
@@ -1551,6 +1557,7 @@ static VAStatus tva_BeginPicture(VADriverContextP ctx, VAContextID id,
      * the picture parameters once for a sequence, and that lifetime is not yet
      * measured. */
     c->have_slice = 0;
+    c->slice_conflict = 0;
     struct tva_va_surface *s = surf_get(d, target);
     s->status = VASurfaceRendering;
     return VA_STATUS_SUCCESS;
@@ -1608,6 +1615,14 @@ static VAStatus tva_RenderPicture(VADriverContextP ctx, VAContextID id,
             if (b->size >= sizeof(VASliceParameterBufferH264) &&
                 c->profile != VAProfileHEVCMain &&
                 c->profile != VAProfileHEVCMain10) {
+                const VASliceParameterBufferH264 *sp = b->data;
+                if (!c->have_slice) {
+                    c->slice_ref_l0 = sp->num_ref_idx_l0_active_minus1;
+                    c->slice_ref_l1 = sp->num_ref_idx_l1_active_minus1;
+                } else if (c->slice_ref_l0 != sp->num_ref_idx_l0_active_minus1 ||
+                           c->slice_ref_l1 != sp->num_ref_idx_l1_active_minus1) {
+                    c->slice_conflict = 1;
+                }
                 memcpy(&c->slice, b->data, sizeof(c->slice));
                 c->have_slice = 1;
             }
@@ -2382,6 +2397,16 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
             DBG("using stream parameter sets (%zu bytes); synthetic checks skipped",
                 n);
         } else {
+        if (c->slice_conflict) {
+            DBG("H264_PPS_REBUILD_REFUSED: reason=multi_slice_conflict "
+                "first_l0=%d first_l1=%d last_l0=%d last_l1=%d",
+                c->slice_ref_l0, c->slice_ref_l1,
+                (int)c->slice.num_ref_idx_l0_active_minus1,
+                (int)c->slice.num_ref_idx_l1_active_minus1);
+            c->failed = 1;
+            c->have_target = 0;
+            return VA_STATUS_ERROR_OPERATION_FAILED;
+        }
         int l0 = c->have_slice ? (int)c->slice.num_ref_idx_l0_active_minus1 : -1;
         int l1 = c->have_slice ? (int)c->slice.num_ref_idx_l1_active_minus1 : -1;
         const char *ovr = getenv("TVA_VA_PS_L0");

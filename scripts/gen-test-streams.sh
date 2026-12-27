@@ -67,6 +67,7 @@ have_encoder() {
 has_x264=$(have_encoder libx264 && echo 1 || echo 0)
 has_x265=$(have_encoder libx265 && echo 1 || echo 0)
 has_vpx=$(have_encoder libvpx-vp9 && echo 1 || echo 0)
+has_vp8=$(have_encoder libvpx && echo 1 || echo 0)
 
 if [ "$has_x264" = 0 ] && [ "$has_x265" = 0 ] && [ "$has_vpx" = 0 ]; then
     echo "ffmpeg has none of libx264 / libx265 / libvpx-vp9." >&2
@@ -135,6 +136,14 @@ if [ "$has_vpx" = 1 ]; then
         -c:v libvpx-vp9 -b:v 2M -g 30 -pix_fmt yuv420p -f ivf
 else
     echo "VP9: skipped (no libvpx-vp9)"
+fi
+
+if [ "$has_vp8" = 1 ]; then
+    echo "VP8 (IVF: whole frames, NO start codes):"
+    gen "$OUT/vp8_640x480.ivf" 640 480 \
+        -c:v libvpx -b:v 500k -g 30 -pix_fmt yuv420p -f ivf
+else
+    echo "VP8: skipped (no libvpx)"
 fi
 
 # The declared geometry is what caps adaptive playback, so print what the
