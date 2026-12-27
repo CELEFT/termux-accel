@@ -177,3 +177,27 @@ H.264、AV1、HEVC 三个合成器都已写出，且都能**与真实编码器�
 3. **放弃逐字节复现，改 permissive**（只保证解码器能接受，不保证与原始一致）—— level 仍需配置，且可能解错
 
 在做出选择前，三个合成器默认不启用，驱动行为不变。
+
+
+---
+
+## 12. HEVC 的另一条路：TVA_VA_PS_FILE 直取真实参数集（2026-12-27）
+
+合成器缺 extras 的阻塞点没有解开，但 HEVC 用「不合成」的方式先打通了：
+`TVA_VA_PS_FILE=<HEVC 文件>` 时，驱动扫描该文件里的 VPS(32)/SPS(33)/PPS(34)，
+校验 NAL header 与 emulation prevention，拼成 Annex-B，在首个 slice 前作为 CSD
+提交给 daemon（`vaapi/tva_va.c`：`ps_load_hevc_file()`，`tva_EndPicture`）。
+
+真机结果（ffmpeg 9.1，`-init_hw_device vaapi=va::0 -hwaccel vaapi`）：
+
+| 流 | stored frame |
+|---|---|
+| testdata/hevc_2k.h265 | 30 |
+| testdata/hevc_4k.h265 | 30 |
+| testdata/h265_main.h265 | 90 |
+
+无 PS 文件时仍旧 0 帧（fail-closed），H.264 的两条路径（PS 文件 / 合成 + L0=2）
+回归仍为 90/90。PS 文件扫描器只认识 VPS/SPS/PPS 三个 NAL 类型，不解析参数集语法。
+
+AV1 仍然走不通：ffmpeg 的 VA-API AV1 路径只交 per-tile 数据（不含 frame header），
+需要完整 AV1 frame header 合成器才能接 MediaCodec，本轮未做。

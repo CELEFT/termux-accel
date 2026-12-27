@@ -98,8 +98,8 @@ TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...
 | `TVA_VA_PS_FILE` 可直接指向视频文件（1 MiB 窗口内扫到完整参数集即采用） | IMPLEMENTED + DEVICE TESTED |
 | 参数集提取工具 `scripts/extract-ps.py` | IMPLEMENTED + DEVICE TESTED |
 | NAL 截断检测（窗口边界：跨边界 NAL 不当作完整 NAL） | IMPLEMENTED + DEVICE TESTED |
-| 流式扫描（读整个文件） | NOT IMPLEMENTED（参数集在第 1 MiB 之后的文件被拒绝，不是被读取） |
-| NAL 完整性（forbidden_zero_bit、EPB 合法性、NAL 真正结束） | NOT IMPLEMENTED（只校验 NAL header 的位置与类型，未做完整语法校验） |
+| 流式扫描（读整个文件） | IMPLEMENTED + AUTOMATED TESTED（64 KiB 分块，无 1 MiB 窗口；`ps_file_too_large` 已删除） |
+| NAL 完整性（forbidden_zero_bit、EPB 合法性、NAL 真正结束） | IMPLEMENTED + DEVICE TESTED（流式扫描校验 header/EPB；参数集语法只读前置字段，边界见代码注释） |
 | 多 PPS：仅支持单 SPS + 单 PPS | IMPLEMENTED（自动化用例未覆盖） |
 | 不同 PPS ID 的自动化 fixture | AUTOMATED TESTED（PPS-ID-0/1/255、10 组往返、fixture 复现码流 PPS 逐字节一致；变异测试确认恒写 0 会被抓到。生产 builder 仍固定 pps_id=0/sps_id=0 —— VA-API 不提供 id） |
 | FFmpeg 第 4 帧停滞定位（第 8 章） | NOT RUN |
@@ -108,6 +108,7 @@ TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...
 | `make check-vaapi` | NOT IMPLEMENTED |
 | HEVC 参数集合成器（VPS/SPS/PPS） | IMPLEMENTED + AUTOMATED TESTED（与 4 个真实 x265 码流逐字节一致；**未接入驱动**） |
 | AV1 sequence header 合成器 | IMPLEMENTED + AUTOMATED TESTED（与真实 4K 样本 17 字节一致；**未接入驱动**） |
+| HEVC 参数集直取（`TVA_VA_PS_FILE` 扫描 VPS/SPS/PPS 并在首帧前提交） | **IMPLEMENTED + DEVICE TESTED**：ffmpeg HEVC 2K 30/30、4K 30/30、720p 90/90；无 PS 文件时仍 0 帧（fail-closed） |
 | 参数集合成器的 extras 来源 | **NOT IMPLEMENTED** —— VA-API 不提供这些字段，驱动无缓存通路 |
 | VP8 / VP9 参数集合成 | NOT IMPLEMENTED |
 | slice header parser | NOT IMPLEMENTED |
@@ -118,8 +119,8 @@ TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...
 
 截断检测的实测依据（`ce8d99a` 提交记录，2026-12-06）：1.2 MB 的流（参数集在开头）
 90/90；38 B 的提取文件 90/90；只有一条跨窗口边界 NAL 的 fixture 被
-`ps_nal_truncated` 拒绝。这只是"拒绝得对"，不等于 NAL 语法校验完整（见上表
-「NAL 完整性」「流式扫描」两行）。
+`ps_nal_truncated` 拒绝。此后流式扫描与 NAL header/EPB 校验已实现并提交
+（`16c4035`），上表两行已同步更新。
 
 ---
 
@@ -1425,8 +1426,15 @@ daemon: 入队 3 · 真实出帧 0 · session end: 0 results (0 B)
 | H.264 | 有（合成） | 3 帧后停滞 |
 | HEVC | 完全没有 | 0 帧，连格式帧都没有 |
 
-**待完成**：为 HEVC（VPS+SPS+PPS）、AV1（sequence header OBU）、VP8/VP9（keyframe header）
-实现参数集合成，**或**找到让 ffmpeg 转发参数集的途径。
+**待完成**：为 AV1（sequence header OBU）、VP8/VP9（keyframe header）实现参数集合成，
+**或**找到让 ffmpeg 转发参数集的途径。
+
+**2026-12-27 更新：HEVC 已通过另一条路径打通。** 驱动在
+`TVA_VA_PS_FILE=<含 VPS/SPS/PPS 的 HEVC 文件>` 时扫描并取用真实参数集
+（不做合成，避免 VA-API 缺失字段的问题），在首个 slice 前作为 CSD 提交：
+ffmpeg HEVC 2K/4K 各 30/30、720p 90/90。无该环境变量时行为不变（fail-closed，0 帧）。
+AV1 仍缺：ffmpeg 的 VA-API AV1 路径只交 per-tile 数据（不含 frame header），
+要补齐需要完整 AV1 frame header 合成器，不在本轮范围。
 
 `VAPictureParameterBufferHEVC` 内嵌了 SPS/PPS 等价字段，技术上可行；
 AV1 可从 `VADecPictureParameterBufferAV1` 重建 sequence header。

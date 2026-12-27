@@ -1593,6 +1593,12 @@ static VAStatus tva_RenderPicture(VADriverContextP ctx, VAContextID id,
                 c->profile != VAProfileHEVCMain10) {
                 memcpy(&c->pic, b->data, sizeof(c->pic));
                 c->have_pic = 1;
+            } else if ((c->profile == VAProfileHEVCMain ||
+                        c->profile == VAProfileHEVCMain10) &&
+                       b->size >= sizeof(VAPictureParameterBufferHEVC)) {
+                /* Only the fact that picture parameters arrived is used
+                 * here; the HEVC struct itself is not read. */
+                c->have_pic = 1;
             }
             break;
         case VASliceParameterBufferType:
@@ -2025,6 +2031,234 @@ static int ps_load_file(const char *path, uint8_t *out, size_t cap,
     return 0;
 }
 
+/* ---------------- HEVC parameter-set file validation -------------------- */
+/* Same contract as ps_load_file, for HEVC: the whole file is scanned as a
+ * stream and exactly one VPS (32), SPS (33) and PPS (34) are taken from it.
+ * These are NOT synthesised - HEVC has no synthesiser in this driver, and
+ * VA-API cannot supply the fields one would need - they are the encoder's
+ * own bytes passed through.  A second definition that differs from the
+ * first is a conflict, not a replacement.
+ *
+ * Checked: the two-byte NAL header (forbidden_zero_bit, type, layer 0,
+ * TemporalId 0) and emulation prevention across the RBSP.  The parameter-set
+ * syntax is not parsed: this path forwards bytes, it does not rebuild them. */
+struct ps_hevc_def {
+    int      have;
+    uint8_t  nal[PS_CAND_MAX];
+    size_t   n;
+};
+
+struct ps_hevc_found {
+    struct ps_hevc_def vps, sps, pps;
+    const char *why;
+};
+
+static int ps_hevc_check(const uint8_t *nal, size_t len, unsigned type,
+                         const char **why)
+{
+    if (len < 2) { *why = "ps_nal_invalid_header"; return -1; }
+    if (nal[0] & 0x80) { *why = "ps_nal_invalid_header"; return -1; }
+    if (((nal[0] >> 1) & 0x3f) != type) {
+        *why = "ps_nal_invalid_header";
+        return -1;
+    }
+    /* nuh_temporal_id_plus1 must not be 0, and a parameter set has
+     * TemporalId 0, so it must be 1.  Only base-layer parameter sets
+     * (nuh_layer_id == 0) are accepted. */
+    if ((nal[1] & 7) != 1) { *why = "ps_nal_invalid_header"; return -1; }
+    if ((((unsigned)(nal[0] & 1) << 5) | (nal[1] >> 3)) != 0) {
+        *why = "ps_nal_invalid_header";
+        return -1;
+    }
+    uint8_t rbsp[PS_CAND_MAX];
+    size_t rn = 0;
+    int rc = ps_unepb(nal + 2, len - 2, rbsp, sizeof rbsp, &rn);
+    if (rc == PS_ERR_EPB) { *why = "ps_nal_invalid_epb"; return -1; }
+    if (rc != 1) { *why = "ps_hevc_ps_too_large"; return -1; }
+    return 0;
+}
+
+static int ps_hevc_take(struct ps_hevc_def *d, const uint8_t *nal, size_t len,
+                        const char *conflict, const char **why)
+{
+    if (d->have) {
+        if (len == d->n && memcmp(nal, d->nal, len) == 0)
+            return 0;                       /* exact duplicate: harmless */
+        *why = conflict;
+        return -1;
+    }
+    memcpy(d->nal, nal, len);
+    d->n = len;
+    d->have = 1;
+    return 0;
+}
+
+struct ps_hevc_scan {
+    struct ps_hevc_found *f;
+    int    in_nal;
+    size_t zeros;
+    size_t nlen;
+    uint8_t nal[PS_CAND_MAX];
+};
+
+static void ps_hevc_put(struct ps_hevc_scan *s, uint8_t b)
+{
+    if (s->nlen < PS_CAND_MAX) s->nal[s->nlen] = b;
+    s->nlen++;
+}
+
+static void ps_hevc_zeros(struct ps_hevc_scan *s, size_t z)
+{
+    size_t room = (s->nlen < PS_CAND_MAX) ? PS_CAND_MAX - s->nlen : 0;
+    size_t take = z < room ? z : room;
+    if (take) memset(s->nal + s->nlen, 0, take);
+    s->nlen += z;
+}
+
+static int ps_hevc_nal_done(struct ps_hevc_scan *s)
+{
+    if (s->nlen == 0) return 0;
+    if (s->nal[0] & 0x80) { s->f->why = "ps_nal_invalid_header"; return -1; }
+    unsigned type = (s->nal[0] >> 1) & 0x3f;
+    if (s->nlen > PS_CAND_MAX) {
+        if (type == 32 || type == 33 || type == 34) {
+            s->f->why = "ps_hevc_ps_too_large";
+            return -1;
+        }
+        return 0;
+    }
+    if (type == 32 || type == 33 || type == 34) {
+        if (ps_hevc_check(s->nal, s->nlen, type, &s->f->why) < 0) return -1;
+        struct ps_hevc_def *d;
+        const char *conflict;
+        if (type == 32) { d = &s->f->vps; conflict = "ps_conflicting_vps"; }
+        else if (type == 33) { d = &s->f->sps; conflict = "ps_conflicting_sps"; }
+        else { d = &s->f->pps; conflict = "ps_conflicting_pps"; }
+        if (ps_hevc_take(d, s->nal, s->nlen, conflict, &s->f->why) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int ps_hevc_scan_byte(struct ps_hevc_scan *s, uint8_t b)
+{
+    if (b == 0) { s->zeros++; return 0; }
+    if (b == 1 && s->zeros >= 2) {
+        if (s->in_nal) {
+            ps_hevc_zeros(s, s->zeros > 3 ? s->zeros - 3 : 0);
+            int rc = ps_hevc_nal_done(s);
+            if (rc < 0) return rc;
+        }
+        s->zeros = 0;
+        s->in_nal = 1;
+        s->nlen = 0;
+        return 0;
+    }
+    if (!s->in_nal) { s->zeros = 0; return 0; }
+    if (s->zeros) { ps_hevc_zeros(s, s->zeros); s->zeros = 0; }
+    ps_hevc_put(s, b);
+    return 0;
+}
+
+static int ps_hevc_feed(struct ps_hevc_scan *s, const uint8_t *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        int rc = ps_hevc_scan_byte(s, p[i]);
+        if (rc < 0) return rc;
+    }
+    return 0;
+}
+
+static int ps_hevc_finish(struct ps_hevc_scan *s)
+{
+    if (!s->in_nal) return 0;
+    ps_hevc_zeros(s, s->zeros);
+    s->zeros = 0;
+    s->in_nal = 0;
+    return ps_hevc_nal_done(s);
+}
+
+/* Returns 0 and fills out/out_len on success; on failure *why names the
+ * reason and nothing is written to out. */
+static int ps_load_hevc_file(const char *path, uint8_t *out, size_t cap,
+                             size_t *out_len, const char **why)
+{
+    *out_len = 0;
+    *why = "ps_file_open_failed";
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+
+    uint8_t *chunk = malloc(PS_CHUNK);
+    if (!chunk) { fclose(f); *why = "ps_file_read_failed"; return -1; }
+
+    struct ps_hevc_found found;
+    struct ps_hevc_scan scan;
+    memset(&found, 0, sizeof found);
+    memset(&scan, 0, sizeof scan);
+    scan.f = &found;
+
+    unsigned long long total = 0;
+    int read_failed = 0, cut = 0;
+    for (;;) {
+        size_t got = fread(chunk, 1, PS_CHUNK, f);
+        if (got) {
+            total += got;
+            if (ps_hevc_feed(&scan, chunk, got) < 0) break;
+        }
+        if (got < PS_CHUNK) {
+            if (ferror(f) || (got == 0 && !feof(f))) {
+                read_failed = 1;
+                break;
+            }
+            if (feof(f)) break;
+            continue;
+        }
+        if (total >= PS_READ_LIMIT) {
+            int c = fgetc(f);
+            if (c == EOF) {
+                if (ferror(f)) read_failed = 1;
+                break;
+            }
+            cut = 1;
+            break;
+        }
+    }
+    free(chunk);
+    fclose(f);
+
+    if (read_failed) { *why = "ps_file_read_failed"; return -1; }
+    if (found.why)   { *why = found.why; return -1; }
+    if (cut) { scan.in_nal = 0; scan.zeros = 0; scan.nlen = 0; }
+    else if (ps_hevc_finish(&scan) < 0) { *why = found.why; return -1; }
+    if (total == 0) { *why = "ps_empty"; return -1; }
+
+    if (!found.vps.have) {
+        *why = cut ? "ps_nal_truncated" : "ps_missing_vps";
+        return -1;
+    }
+    if (!found.sps.have) {
+        *why = cut ? "ps_nal_truncated" : "ps_missing_sps";
+        return -1;
+    }
+    if (!found.pps.have) {
+        *why = cut ? "ps_nal_truncated" : "ps_missing_pps";
+        return -1;
+    }
+
+    size_t need = 12 + found.vps.n + found.sps.n + found.pps.n;
+    if (need > cap) { *why = "ps_output_too_small"; return -1; }
+
+    uint8_t *p = out;
+    memcpy(p, "\x00\x00\x00\x01", 4); p += 4;
+    memcpy(p, found.vps.nal, found.vps.n); p += found.vps.n;
+    memcpy(p, "\x00\x00\x00\x01", 4); p += 4;
+    memcpy(p, found.sps.nal, found.sps.n); p += found.sps.n;
+    memcpy(p, "\x00\x00\x00\x01", 4); p += 4;
+    memcpy(p, found.pps.nal, found.pps.n); p += found.pps.n;
+    *out_len = need;
+    return 0;
+}
+
 static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
 {
     struct tva_va_driver *d = D(ctx);
@@ -2269,6 +2503,38 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
             /* A failed build is not a successful parameter-set submission. */
             DBG("could not synthesise SPS/PPS for H.264 profile %d",
                 (int)c->profile);
+        }
+    }
+
+    /*
+     * HEVC: ffmpeg's VA-API decoder reports VAPictureParameterBufferHEVC and
+     * slice data but never forwards VPS/SPS/PPS - the daemon trace shows
+     * every unit as ps=0 vcl=1 - so MediaCodec has nothing to configure
+     * from and emits no frames.  There is no HEVC synthesiser here (VA-API
+     * does not carry the fields one would need), so the caller can instead
+     * name the stream with TVA_VA_PS_FILE and the real parameter sets are
+     * taken from it and submitted as CSD before the first slice.
+     */
+    if (codec_of_profile(c->profile) == ACCEL_CODEC_HEVC &&
+        !c->ps_sent && c->have_pic) {
+        const char *psf = getenv("TVA_VA_PS_FILE");
+        if (psf && psf[0]) {
+            uint8_t ps[4096];
+            size_t n = 0;
+            const char *why = NULL;
+            if (ps_load_hevc_file(psf, ps, sizeof(ps), &n, &why) < 0) {
+                DBG("HEVC_PS_FILE_REFUSED: reason=%s path=%s", why, psf);
+                c->failed = 1;
+                c->have_target = 0;
+                return VA_STATUS_ERROR_OPERATION_FAILED;
+            }
+            if (submit_unit(d, ps, n, c->target, 0) < 0) {
+                c->failed = 1;
+                c->have_target = 0;
+                return VA_STATUS_ERROR_OPERATION_FAILED;
+            }
+            c->ps_sent = 1;
+            DBG("HEVC parameter sets from %s (%zu bytes) after DECCFG", psf, n);
         }
     }
 
