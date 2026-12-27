@@ -101,9 +101,10 @@ TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...
 | 流式扫描（读整个文件） | IMPLEMENTED + AUTOMATED TESTED（64 KiB 分块，无 1 MiB 窗口；`ps_file_too_large` 已删除） |
 | NAL 完整性（forbidden_zero_bit、EPB 合法性、NAL 真正结束） | IMPLEMENTED + DEVICE TESTED（流式扫描校验 header/EPB；参数集语法只读前置字段，边界见代码注释） |
 | 多 PPS：仅支持单 SPS + 单 PPS | IMPLEMENTED（自动化用例未覆盖） |
+| H.264 其余尺寸/特性的 ffmpeg 回归（PS_FILE 路径） | DEVICE TESTED：bframes 640x480、odd 1282x722、portrait 810x1440 各 90/90 |
 | 不同 PPS ID 的自动化 fixture | AUTOMATED TESTED（PPS-ID-0/1/255、10 组往返、fixture 复现码流 PPS 逐字节一致；变异测试确认恒写 0 会被抓到。生产 builder 仍固定 pps_id=0/sps_id=0 —— VA-API 不提供 id） |
-| FFmpeg 第 4 帧停滞定位（第 8 章） | NOT RUN |
-| `have_pic` 生命周期实测 | NOT MEASURED |
+| FFmpeg 第 4 帧停滞定位（第 8 章） | LOCATED：根因是合成 PPS 的 `num_ref_idx_l0_default_active_minus1`（见第 8 章）；现由 fail-closed + `TVA_VA_PS_FILE` / `TVA_VA_PS_L0` 覆盖 |
+| `have_pic` 生命周期实测 | MEASURED：ffmpeg H.264 每帧都 CreateBuffer + RenderPicture(picture)，90 帧各 90 次，不是只在首帧发一次 |
 | 多 slice 参数冲突拒绝 | NOT IMPLEMENTED |
 | `make check-vaapi` | NOT IMPLEMENTED |
 | HEVC 参数集合成器（VPS/SPS/PPS） | IMPLEMENTED + AUTOMATED TESTED（与 4 个真实 x265 码流逐字节一致；**未接入驱动**） |
