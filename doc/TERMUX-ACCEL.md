@@ -116,7 +116,7 @@ TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=/tmp/ps.bin ffmpeg ...
 | VP8 帧前缀重建（`tva_vp8_frame.c`） | IMPLEMENTED + DEVICE TESTED：ffmpeg VP8 stored=90（此前 0）；前缀与整帧对 90 帧逐字节一致；smoke 走整帧透传仍 90/90 |
 | slice header parser | NOT IMPLEMENTED |
 | 编码后端真机验证 | **IMPLEMENTED + DEVICE TESTED**：`tva_va_enc_smoke 30 1280 720` 30/30 帧、40118 B；独立 ffmpeg 解回 1280x720、frame=30（需 daemon 启动时设 `TERMUX_ACCEL_VENC_BACKEND=venc.mediacodec`） |
-| dma-buf / DRM PRIME / fence | NOT IMPLEMENTED |
+| dma-buf / DRM PRIME / fence | NOT IMPLEMENTED —— 可行性探测 `tools/ahbprobe.c`（需在 Termux 原生侧运行）；设计与依赖见 `doc/VIDEOPIPE-DESIGN.md` |
 | 性能基准 | IMPLEMENTED（`scripts/bench-vaapi.sh`）：H.264 720p ~92 fps、HEVC 2K ~46 fps、HEVC 4K ~41 fps（单次）、AV1 4K 真实视频 ~46 fps、VP9 720p ~96 fps、VP8 640x480 ~209 fps（smoke 全帧 sync、含 IPC 往返） |
 
 截断检测的实测依据（`ce8d99a` 提交记录，2026-12-06）：1.2 MB 的流（参数集在开头）
