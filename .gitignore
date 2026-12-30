@@ -14,3 +14,4 @@ testdata/
 # compiled smoke instruments (no extension, so the *.so rule misses them)
 vaapi/tva_va_smoke
 vaapi/tva_va_enc_smoke
+vaapi/tva_va_coverage

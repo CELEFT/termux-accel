@@ -27,6 +27,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "tva.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -218,6 +220,20 @@ struct accel_video_fmt {
 #define ACCEL_KIND_ENCFRAME  (ACCEL_KIND_BACKEND + 1u)  /* up:   one raw frame */
 #define ACCEL_KIND_ENCBITS   (ACCEL_KIND_BACKEND + 2u)  /* down: bitstream     */
 #define ACCEL_KIND_DECCFG    (ACCEL_KIND_BACKEND + 3u)  /* up:   decoder setup */
+#define ACCEL_KIND_UBO_NEW   (ACCEL_KIND_BACKEND + 4u)  /* experimental: UBO descriptor created  */
+#define ACCEL_KIND_UBO_REF   (ACCEL_KIND_BACKEND + 5u)  /* experimental: UBO descriptor imported */
+#define ACCEL_KIND_UBO_REL   (ACCEL_KIND_BACKEND + 6u)  /* experimental: UBO reference released  */
+
+/* Experimental microkernel control payload for the UBO kinds above.  A backend
+ * or transport that adopts UBOs sends this as the slot payload; the fd (when
+ * mem_type == TVA_MEM_DMABUF) is delivered separately.  Not yet consumed by
+ * any backend: the registry exists so the transport can be wired next. */
+struct accel_ubo_msg {
+    uint64_t ubo_id;
+    uint32_t client_id;
+    uint32_t flags;
+    uint32_t _rsvd[12];
+};
 
 /* Codec numbers rather than MIME strings: a fixed-width wire field keeps the
  * struct byte-identical on both ends, and only the daemon needs the MIME. */
@@ -291,6 +307,69 @@ struct accel_enc_frame {
     uint32_t layout;        /* ACCEL_LAYOUT_* of the payload */
     uint32_t _rsvd[4];      /* keep this 32 bytes */
 };
+
+/* ---------------------------------------------- experimental microkernel --
+ *
+ * Unified Memory Manager (UMM) + per-backend hooks for the user-space
+ * microkernel direction (see doc/MICROKERNEL-EXPERIMENT.md).  Everything in
+ * this section is experimental and additive: the existing memfd rings and the
+ * vdec/venc backends are unchanged when no backend provides mk ops.
+ *
+ * The daemon owns the only reference to the duplicated dmabuf fd; clients get
+ * their own dup on import and must close it.  Client disconnect calls
+ * accel_umm_client_cleanup(client_id), which drops every reference that client
+ * held and closes objects whose refcount reaches zero.
+ */
+typedef struct accel_mk_ops {
+    /* Export a native hardware buffer as a UBO; the implementation calls
+     * accel_umm_register() with the fd it produced. */
+    int  (*export_ubo)(void *ctx, void *native_buf,
+                       tva_hw_frame_desc_t *out_desc, int *out_fd);
+    /* Import an existing UBO into this backend (zero-copy consume). */
+    int  (*import_ubo)(void *ctx, const tva_hw_frame_desc_t *desc,
+                       int dmabuf_fd, int fence_fd);
+    /* Client disconnect or hardware fault: release backend-side resources. */
+    void (*cleanup_client)(void *ctx, uint32_t client_id);
+} accel_mk_ops_t;
+
+int  accel_mk_register(const accel_mk_ops_t *ops);
+const accel_mk_ops_t *accel_mk_ops(void);
+int  accel_mk_export_ubo(void *ctx, void *native_buf,
+                         tva_hw_frame_desc_t *out_desc, int *out_fd);
+int  accel_mk_import_ubo(void *ctx, const tva_hw_frame_desc_t *desc,
+                         int dmabuf_fd, int fence_fd);
+void accel_mk_cleanup_client(void *ctx, uint32_t client_id);
+
+#define ACCEL_UMM_MAX_UBOS  256
+#define ACCEL_UMM_MAX_REFS  1024
+
+typedef struct accel_umm_stats {
+    uint64_t live_objects;
+    uint64_t total_created;
+    uint64_t total_released;
+    uint64_t total_refs;
+    uint64_t total_fd_dups;
+    uint64_t cleanup_dropped;
+} accel_umm_stats_t;
+
+/* Register a new UBO owned by client_id.  `dmabuf_fd` may be -1 for metadata
+ * only; otherwise the registry dups it and the caller keeps its own fd. */
+int  accel_umm_register(int32_t client_id, const tva_hw_frame_desc_t *desc,
+                        int dmabuf_fd, uint64_t *ubo_id_out);
+/* Import: adds one reference for client_id, returns the full descriptor and
+ * (when present) a fresh dup of the fd.  Caller must close *fd_out. */
+int  accel_umm_import(int32_t client_id, uint64_t ubo_id,
+                      tva_hw_frame_desc_t *desc_out, int *fd_out);
+int  accel_umm_retain(int32_t client_id, uint64_t ubo_id);
+int  accel_umm_release(int32_t client_id, uint64_t ubo_id);
+/* Metadata lookup without taking a reference. */
+int  accel_umm_find(uint64_t ubo_id, tva_hw_frame_desc_t *desc_out);
+/* Drop all references held by client_id; returns how many were dropped.
+ * Object fds are closed when their last reference goes away. */
+int  accel_umm_client_cleanup(int32_t client_id);
+void accel_umm_stats(accel_umm_stats_t *out);
+/* Test helper: release every object and reset counters. */
+void accel_umm_reset(void);
 
 /* --------------------------------------------------------------- backend */
 /*
@@ -372,6 +451,9 @@ typedef struct accel_backend_ops {
     int  (*sync)(void *ctx, uint32_t timeout_ms);
     void (*context_destroy)(void *ctx);
     int  (*health)(void);
+
+    /* Experimental microkernel hooks; NULL for existing backends. */
+    const accel_mk_ops_t *mk;
 } accel_backend_ops_t;
 
 /* -------------------------------------------------------------- registry */

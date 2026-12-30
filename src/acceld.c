@@ -42,6 +42,7 @@
 #define _GNU_SOURCE
 #endif
 #include "accel.h"
+#include "accel_cfg.h"
 #include "tva.h"
 
 #include <errno.h>
@@ -457,6 +458,7 @@ static void *session_thread(void *arg)
     }
 
     char envname[64];
+    accel_backend_env_name(dev, envname, sizeof(envname));
     dlog(1, "[%d] hello: v%u/%u device=%s down=%u x %llu up=%u x %llu "
             "backend=%s (%s via %s)",
          s->id, ver, ACCEL_HELLO_VERSION_MAX, accel_device_name(dev),
@@ -607,6 +609,18 @@ static void *session_thread(void *arg)
         s->ops->sync(s->ctx, 0);
 
 out:
+    /* Experimental UMM: drop every UBO reference owned by this client and let
+     * the linked mk backend release its client-side resources.  Runs on both
+     * the normal and the refuse path. */
+    {
+        int dropped = accel_umm_client_cleanup((uint32_t)s->id);
+        if (dropped > 0)
+            dlog(1, "[%d] umm released %d UBO reference(s) on disconnect",
+                 s->id, dropped);
+    }
+    if (s->ops && s->ops->mk && s->ops->mk->cleanup_client)
+        s->ops->mk->cleanup_client(s->ctx, (uint32_t)s->id);
+
     if (s->ops && s->ops->context_destroy)
         s->ops->context_destroy(s->ctx);
 
@@ -717,6 +731,70 @@ static int make_parent_shared(const char *sock_path)
     return chmod(parent, 01777);
 }
 
+/* ---------------------------------------------------------------- config */
+/* Parsed once at startup; see doc/CONFIG-DESIGN.md.  Config values are only
+ * defaults: CLI flags and non-empty environment variables still win. */
+static accel_cfg_t g_cfg;
+
+static const accel_backend_ops_t *cfg_auto_backend(accel_device_t dev)
+{
+    /* "auto" skips the synthetic fallback so a compiled-in hardware backend
+     * is selected without any environment variable. */
+    for (int k = 0; k < accel_backend_count(); k++) {
+        const accel_backend_ops_t *o = accel_backend_at(k);
+        if (o->device == dev && strcmp(o->name, "null") != 0)
+            return o;
+    }
+    return NULL;
+}
+
+static void cfg_apply(void)
+{
+    log_level = g_cfg.log_level;
+    log_stamp = g_cfg.log_timestamp;
+
+    if (g_cfg.trace)
+        setenv("TVA_MC_TRACE", "1", 0);   /* env keeps precedence */
+
+    for (int d = 0; d < ACCEL_DEVICE_MAX; d++) {
+        char en[64];
+        accel_backend_env_name((accel_device_t)d, en, sizeof(en));
+        const char *envv = getenv(en);
+        if (envv && *envv)
+            continue;                       /* environment request wins */
+        const char *want = g_cfg.backend[d];
+        if (!want || !*want)
+            continue;
+        if (!strcmp(want, "auto")) {
+            const accel_backend_ops_t *o = cfg_auto_backend((accel_device_t)d);
+            if (o)
+                setenv(en, o->name, 0);
+        } else {
+            setenv(en, want, 0);
+        }
+    }
+}
+
+static const char *const dev_cfg_names[ACCEL_DEVICE_MAX] = {
+    [ACCEL_VDEC] = "vdec", [ACCEL_VENC] = "venc",
+    [ACCEL_NPU] = "npu", [ACCEL_GPU] = "gpu", [ACCEL_CL] = "cl",
+};
+
+/* CLI > environment > config file > built-in default, for the socket path. */
+static const char *effective_socket(const char *sock_arg, char *buf,
+                                    size_t cap)
+{
+    if (sock_arg && *sock_arg)
+        return sock_arg;
+    const char *es = getenv("TERMUX_ACCEL_SOCKET");
+    const char *ed = getenv("TERMUX_ACCEL_SOCKET_DIR");
+    if ((es && *es) || (ed && *ed))
+        return resolve_socket_path(buf, cap);
+    if (g_cfg.socket[0])
+        return g_cfg.socket;
+    return resolve_socket_path(buf, cap);
+}
+
 /* ---------------------------------------------------------------- usage */
 static void usage(const char *p)
 {
@@ -730,6 +808,10 @@ static void usage(const char *p)
 "  --require-uplink       Refuse sessions that offer no uplink ring.\n"
 "  --list-backends        Print the backend registry and exit.\n"
 "  --print-endpoint       Print the resolved socket path and exit.\n"
+"  --umm-stats            Print the experimental UMM counters and exit.\n"
+"  --config <path>        Configuration file (see scripts/acceld.conf.example).\n"
+"  --print-config         Print the effective configuration and exit.\n"
+"  --check-config         Validate the configuration file and exit.\n"
 "  -v / -q                Debug / errors-only logging (default: info).\n"
 "  -t                     Timestamp every log line.\n"
 "  -h                     This help.\n"
@@ -771,11 +853,45 @@ int main(int argc, char **argv)
     if (accel_register_mediacodec_enc_backend)
         accel_register_mediacodec_enc_backend();
 
+    /* ---- configuration file ------------------------------------------- */
+    accel_cfg_init(&g_cfg);
+    const char *cfg_arg = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--config")) {
+            if (i + 1 >= argc) {
+                dlog(0, "%s: --config requires a path", argv[0]);
+                return 1;
+            }
+            cfg_arg = argv[++i];
+        }
+    }
+    const char *env_cfg = getenv("TERMUX_ACCEL_CONFIG");
+    const char *cfg_req = cfg_arg ? cfg_arg
+                                  : ((env_cfg && *env_cfg) ? env_cfg : NULL);
+    char cfg_path[ACCEL_CFG_PATH_MAX];
+    accel_cfg_resolve_path(&g_cfg, cfg_req, cfg_path, sizeof(cfg_path));
+    if (cfg_req && !cfg_path[0]) {
+        dlog(0, "config path too long");
+        return 1;
+    }
+    {
+        char cfgerr[512];
+        if (accel_cfg_load(&g_cfg, cfg_path, cfgerr, sizeof(cfgerr)) < 0) {
+            dlog(0, "config: %s", cfgerr);
+            return 1;
+        }
+    }
+    cfg_apply();
+
+    int print_cfg = 0, check_cfg = 0;
     for (int i = 1; i < argc; i++) {
         if      (!strcmp(argv[i], "-v")) log_level = 2;
         else if (!strcmp(argv[i], "-q")) log_level = 0;
         else if (!strcmp(argv[i], "-t")) log_stamp = 1;
         else if (!strcmp(argv[i], "--sock") && i + 1 < argc) sock_arg = argv[++i];
+        else if (!strcmp(argv[i], "--config") && i + 1 < argc) i++;
+        else if (!strcmp(argv[i], "--print-config")) print_cfg = 1;
+        else if (!strcmp(argv[i], "--check-config")) check_cfg = 1;
         else if (!strcmp(argv[i], "--synthetic-frames") && i + 1 < argc)
             synthetic = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--require-uplink")) {
@@ -803,7 +919,21 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--print-endpoint")) {
             char b[512];
-            printf("%s\n", sock_arg ? sock_arg : resolve_socket_path(b, sizeof(b)));
+            const char *ep = effective_socket(sock_arg, b, sizeof(b));
+            printf("%s\n", ep ? ep : "");
+            return 0;
+        }
+        else if (!strcmp(argv[i], "--umm-stats")) {
+            accel_umm_stats_t st;
+            accel_umm_stats(&st);
+            printf("umm: live=%llu created=%llu released=%llu refs=%llu "
+                   "fd_dups=%llu cleanup_dropped=%llu\n",
+                   (unsigned long long)st.live_objects,
+                   (unsigned long long)st.total_created,
+                   (unsigned long long)st.total_released,
+                   (unsigned long long)st.total_refs,
+                   (unsigned long long)st.total_fd_dups,
+                   (unsigned long long)st.cleanup_dropped);
             return 0;
         }
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
@@ -817,6 +947,36 @@ int main(int argc, char **argv)
         }
     }
 
+    if (check_cfg) {
+        if (g_cfg.loaded)
+            printf("config OK: %s%s\n", g_cfg.config_path,
+                   g_cfg.warnings ? " (with warnings)" : "");
+        else
+            printf("config OK (built-in defaults; no config file found)\n");
+        return 0;
+    }
+    if (print_cfg) {
+        char sb[512];
+        const char *sp = effective_socket(sock_arg, sb, sizeof(sb));
+        printf("config_file = %s\n",
+               g_cfg.loaded ? g_cfg.config_path : "(none)");
+        printf("socket = %s\n", sp ? sp : "");
+        printf("log_file = %s\n", g_cfg.log_file[0] ? g_cfg.log_file
+               : "(default: <socket dir>/termux-accel.log)");
+        printf("log_level = %s\n", accel_cfg_level_name(log_level));
+        printf("log_timestamp = %s\n", log_stamp ? "yes" : "no");
+        printf("trace = %s\n", getenv("TVA_MC_TRACE") ? "yes" : "no");
+        for (int d = 0; d < ACCEL_DEVICE_MAX; d++) {
+            const accel_backend_ops_t *o =
+                accel_backend_select_ex((accel_device_t)d, NULL);
+            printf("backend.%s = %s\n", dev_cfg_names[d],
+                   o ? o->name : "<none>");
+        }
+        printf("bin = %s\n", g_cfg.bin);
+        printf("ld_library_path = %s\n", g_cfg.ld_library_path);
+        return 0;
+    }
+
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
@@ -828,11 +988,11 @@ int main(int argc, char **argv)
 
     char resolved[512];
     char trimmed[512];
-    const char *sock_path = sock_arg ? sock_arg
-                                     : resolve_socket_path(resolved, sizeof(resolved));
+    const char *sock_path = effective_socket(sock_arg, resolved,
+                                             sizeof(resolved));
     if (!sock_path || !*sock_path) {
         dlog(0, "cannot determine the socket path (--sock, TERMUX_ACCEL_SOCKET, "
-                "TERMUX_ACCEL_SOCKET_DIR or TMPDIR)");
+                "TERMUX_ACCEL_SOCKET_DIR, config socket or TMPDIR)");
         return 1;
     }
 

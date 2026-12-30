@@ -26,7 +26,7 @@ OBJ     := $(BUILD)/obj
 SRC     := src
 SCRIPTS := scripts
 
-LIBOBJS := $(OBJ)/tva.o $(OBJ)/accel.o
+LIBOBJS := $(OBJ)/tva.o $(OBJ)/accel.o $(OBJ)/accel_umm.o $(OBJ)/accel_cfg.o
 BINS    := $(BUILD)/acceld $(BUILD)/accel-probe $(BUILD)/accel-client
 
 ifeq ($(HAVE_MEDIANDK),1)
@@ -69,12 +69,26 @@ install: all
 	@echo "installed.  next: termux-accel-start"
 
 # ---- check ---------------------------------------------------------------
-check: all syntax-backends
+check: all syntax-backends test-umm test-cfg
 	$(BUILD)/acceld --print-endpoint
 	$(BUILD)/acceld --list-backends
 	$(BUILD)/accel-probe --help >/dev/null && echo "probe usage OK"
 	$(BUILD)/accel-client --help >/dev/null && echo "client usage OK"
 	@bash scripts/check-backend-syntax.sh
+
+# Experimental UMM unit test: pure POSIX, no device needed.
+test-umm: | $(BUILD)
+	$(CC) $(CFLAGS) -o $(BUILD)/accel_umm_test tests/accel_umm_test.c \
+	    src/accel_umm.c -lpthread
+	$(BUILD)/accel_umm_test
+.PHONY: test-umm
+
+# Configuration file parser unit test: pure C, no device needed.
+test-cfg: | $(BUILD)
+	$(CC) $(CFLAGS) -o $(BUILD)/accel_cfg_test tests/accel_cfg_test.c \
+	    src/accel_cfg.c
+	$(BUILD)/accel_cfg_test
+.PHONY: test-cfg
 
 # Typecheck the on-device backends without an NDK, using stub headers.  Keeps
 # backend_*.c from rotting in the tree until someone cross-builds it.

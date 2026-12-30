@@ -103,6 +103,12 @@ AV1 输入不要再强制 `-f av1`，按 `使用文档.md` §7.2 的命令直接
 
 ### P0 —— dma-buf / DRM PRIME 导出（唯一实质阻塞）
 
+> 实验性脚手架已就位（2026-12-30）：`include/tva.h` 的 `tva_hw_frame_desc_t`、
+> `include/accel.h` 的 `accel_mk_ops_t` 与 UMM API、`src/accel_umm.c` 的 UBO
+> 注册表/引用计数/断连回收、`acceld --umm-stats`、`tests/accel_umm_test.c`
+> （`make test-umm`）。详细边界见 `doc/MICROKERNEL-EXPERIMENT.md`。
+> 尚未完成的是 fd 线上传输与 VDEC→AHardwareBuffer 的真实对接。
+
 依赖顺序（详细见 `doc/VIDEOPIPE-DESIGN.md`）：
 
 1. **D1 原生侧 AHB 探测**：`tools/ahbprobe.c` 已有并在 `build-ndk/ahbprobe` 编好，
@@ -161,7 +167,10 @@ termux-accel/
 │   └── Makefile               all / smoke / check-vaapi / test-slice-conflict
 ├── tools/                     mcprobe.c / ahbprobe.c / drm_shim_tva.c
 ├── scripts/                   build-ndk.sh / gen-test-streams.sh / bench-vaapi.sh /
-│                               chrome-tva.sh / extract-ps.py / harness.sh / 生命周期
+│                               chrome-tva.sh / extract-ps.py / harness.sh /
+│                               termux-accel-start.sh（配置驱动，默认零配置）/
+│                               termux-accel-stop.sh / termux-accel-watchdog.sh /
+│                               termux-accel-boot.sh / acceld.conf.example
 ├── testdata/                  gen-test-streams.sh 生成的测试码流（不入库）
 ├── samples/real_av1_4k_60f.ivf  真实 AV1 4K 样本（入库）
 └── doc/                       TERMUX-ACCEL.md（历史）、VIDEOPIPE-DESIGN.md 等

@@ -1,0 +1,41 @@
+# acceld.conf.example - copy to ~/.config/termux-accel/acceld.conf
+#
+# All keys are optional; the values below are the built-in defaults.
+# Precedence: CLI flags > environment variables > this file > defaults.
+# Validate with:  acceld --check-config
+# Inspect with:   acceld --print-config
+
+# Socket endpoint.  Full path to a .sock file, or a directory (the daemon
+# appends termux-accel.sock).  Empty = historical default:
+# /tmp/termux-accel/termux-accel.sock.
+# socket = /tmp/termux-accel/termux-accel.sock
+
+# Log file used by scripts/termux-accel-start.sh (the daemon itself writes to
+# stderr).  Empty = <socket dir>/termux-accel.log.
+# log_file = /data/data/com.termux/files/usr/tmp/acceld.log
+
+# error | info | debug   (equivalent to -q / default / -v)
+log_level = info
+
+# Timestamp every log line (equivalent to -t).
+log_timestamp = yes
+
+# MediaCodec trace (equivalent to TVA_MC_TRACE=1).
+trace = no
+
+# Backends.  auto = use the compiled-in hardware backend if present
+# (vdec.mediacodec / venc.mediacodec), else fall back to the null backend.
+# Any other value is a backend name, exactly like TERMUX_ACCEL_<DEV>_BACKEND.
+backend.vdec = auto
+backend.venc = auto
+backend.npu  = auto
+backend.gpu  = auto
+backend.cl   = auto
+
+# Launcher settings (used by scripts/termux-accel-start.sh).
+# auto = prefer build-ndk/acceld, then $PATH, then build/acceld.
+bin = auto
+
+# Appended to LD_LIBRARY_PATH by the launcher when missing (existing entries
+# are kept and searched first).
+ld_library_path = /apex/com.android.i18n/lib64

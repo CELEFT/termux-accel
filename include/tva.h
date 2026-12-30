@@ -73,6 +73,33 @@ struct tva_tensor_table {
     struct tva_tensor tensors[TVA_SLOT_MAXTENSOR];
 };
 
+/* ---- experimental microkernel UMM descriptors (accel_mk) --------------
+ *
+ * A hardware frame shared between engines (VDEC -> VideoPipe/GPU) is described
+ * by this 64-byte descriptor.  The actual fd travels separately (SCM_RIGHTS on
+ * a control channel or a per-session side socket); the UMM registry on the
+ * daemon side owns a dup of it and hands out new dups per import.
+ */
+typedef enum {
+    TVA_MEM_MEMFD  = 0,   /* existing CPU shared-memory pool / fallback */
+    TVA_MEM_DMABUF = 1,   /* zero-copy AHardwareBuffer / DMA-BUF frame */
+} tva_mem_type_t;
+
+typedef struct {
+    uint64_t ubo_id;        /* microkernel-global Unified Buffer Object id */
+    uint32_t mem_type;      /* tva_mem_type_t */
+    uint32_t fourcc;        /* e.g. DRM_FORMAT_NV12 / DRM_FORMAT_ABGR8888 */
+    uint64_t modifier;      /* hardware compression modifier (UBWC/AFBC) */
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride[3];
+    uint32_t offset[3];
+    int32_t  has_fence;     /* a sync_file fd accompanies the transport */
+} tva_hw_frame_desc_t;
+
+_Static_assert(sizeof(tva_hw_frame_desc_t) == 64,
+               "tva_hw_frame_desc_t is a 64-byte wire descriptor");
+
 /* ---- one ring's descriptor (exactly 256 B, cacheline separated) ------- */
 struct tva_ring_desc {
     /* geometry: written once at setup, then read-only */

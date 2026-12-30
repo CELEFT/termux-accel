@@ -74,6 +74,15 @@ $(ENCSMOKE): tva_va_enc_smoke.c
 
 smoke: $(SMOKE) $(ENCSMOKE)
 
+# VA-API surface coverage audit (Phase 0 gap list).  Needs libva + X11; run
+# with the driver env set, e.g. LIBVA_DRIVERS_PATH=$PWD LIBVA_DRIVER_NAME=tva.
+COVERAGE := tva_va_coverage
+$(COVERAGE): tva_va_coverage.c
+	$(CC) -O2 -Wall -Wextra -std=c11 -o $@ $< -lva -lva-x11 -lX11
+
+coverage: $(COVERAGE)
+.PHONY: coverage
+
 # Device test for the multi-slice reference-list conflict refusal.  Needs a
 # running daemon, an X display and TVA_VA_SPS_SYNTH=1, so it is NOT part of
 # check-vaapi (which must stay device-free).
