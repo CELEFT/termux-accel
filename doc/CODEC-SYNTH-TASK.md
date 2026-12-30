@@ -1,5 +1,8 @@
 # 任务：为非 H.264 编码补齐参数集合成
 
+> **状态（2026-12-30）**：本文件是 2026-12-06 的历史任务简报，其中目标已全部完成
+> （HEVC 合成器接入驱动、AV1 走 `TVA_VA_PS_FILE=<IVF>` 的整 TU 路径、VP8 帧前缀重建、
+> VP9 免改动）。当前状态以 `HANDOFF.md` / `使用文档.md` 为准。
 > 基线：`debug/ffmpeg-syncsurface-stall`，HEAD `ce8d99a`
 > 目标：让 `ffmpeg + VA-API` 路径能解 HEVC / AV1 / VP8 / VP9，而不只是 smoke 工具能解。
 
