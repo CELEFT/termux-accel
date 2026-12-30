@@ -20,7 +20,7 @@ TARGET  := tva_drv_video.so
 OBJS    := $(OBJ)/tva_va.o $(OBJ)/tva_link.o $(OBJ)/tva_va_stubs.o \
            $(OBJ)/tva_h264_sps.o $(OBJ)/tva_vp8_frame.o \
            $(OBJ)/tva_hevc_parse.o $(OBJ)/tva_hevc_ps.o \
-           $(OBJ)/tva_av1_stream.o $(OBJ)/tva.o
+           $(OBJ)/tva_av1_stream.o $(OBJ)/tva_h264_slice.o $(OBJ)/tva.o
 
 .PHONY: all check install smoke clean
 
@@ -41,10 +41,12 @@ $(OBJ)/%.o: %.c tva_va.h ../include/tva.h ../include/accel.h | $(OBJ)
 # Header-only dependencies the generic pattern cannot know about.  The AV1
 # stream mapper is pulled in by both the driver and its own test.
 $(OBJ)/tva_av1_stream.o: tva_av1_stream.h
-$(OBJ)/tva_va.o: tva_av1_stream.h
+$(OBJ)/tva_va.o: tva_av1_stream.h tva_h264_slice.h
 
+# -lX11 is for vaPutSurface (presents NV12 surfaces to an X11 drawable via
+# ctx->native_dpy, which libva's X11 vaGetDisplay() stores there).
 $(TARGET): $(OBJS)
-	$(CC) -shared -o $@ $^ $(LDLIBS)
+	$(CC) -shared -o $@ $^ -lX11 $(LDLIBS)
 
 # The symbol name libva looks for is formatted from ITS OWN VA_MAJOR/MINOR, so
 # check that we exported the expected ones rather than assuming.
@@ -83,19 +85,27 @@ $(COVERAGE): tva_va_coverage.c
 coverage: $(COVERAGE)
 .PHONY: coverage
 
+# Run the surface audit against the freshly built driver.  Needs an X display
+# (DISPLAY), not a running daemon: all checks here are local surface/VPP/API
+# calls.  Prints the PASS/FAIL/UNIMPL/UNSUPP summary and fails on any FAIL row.
+check-coverage: all $(COVERAGE)
+	LIBVA_DRIVERS_PATH=$(CURDIR) LIBVA_DRIVER_NAME=tva ./$(COVERAGE)
+.PHONY: check-coverage
+
 # Device test for the multi-slice reference-list conflict refusal.  Needs a
-# running daemon, an X display and TVA_VA_SPS_SYNTH=1, so it is NOT part of
-# check-vaapi (which must stay device-free).
+# running daemon and an X display, so it is NOT part of check-vaapi (which must
+# stay device-free).  Runs without TVA_VA_SPS_SYNTH: H.264 parameter-set recovery
+# is on by default when the bitstream itself carries no SPS/PPS.
 $(OBJ)/tva_va_conflict_test: tva_va_conflict_test.c | $(OBJ)
 	$(CC) -O2 -Wall -Wextra -std=c11 -o $@ $< -lva -lva-x11 -lX11
 
 test-slice-conflict: $(OBJ)/tva_va_conflict_test
-	TVA_VA_SPS_SYNTH=1 $(OBJ)/tva_va_conflict_test conflict
-	TVA_VA_SPS_SYNTH=1 $(OBJ)/tva_va_conflict_test same
+	$(OBJ)/tva_va_conflict_test conflict
+	$(OBJ)/tva_va_conflict_test same
 .PHONY: test-slice-conflict
 
 clean:
-	rm -rf $(OBJ) $(TARGET) $(SMOKE) $(ENCSMOKE)
+	rm -rf $(OBJ) $(TARGET) $(SMOKE) $(ENCSMOKE) $(COVERAGE)
 
 # Exact-byte PPS tests.  The expected bytes come from the stream, never from
 # the builder: it must derive them from the input fields alone.
@@ -157,8 +167,9 @@ test-vp8: $(OBJ)/tva_vp8_frame.o
 	$(OBJ)/tva_vp8_frame_test
 .PHONY: test-vp8
 
-# H.264 slice header parser.  Standalone for now; integrated into the driver
-# only to tag the override source (Phase 1), see tva_h264_slice.h.
+# H.264 slice header parser.  In $(OBJS): the driver uses it for pps_id and
+# num_ref_idx_active_override_flag when rebuilding PPS (Phase 1), see
+# tva_h264_slice.h.
 $(OBJ)/tva_h264_slice.o: tva_h264_slice.c tva_h264_slice.h | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
 

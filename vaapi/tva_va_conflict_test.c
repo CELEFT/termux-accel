@@ -8,8 +8,8 @@
  * driver's own diagnostic on stderr to tell a conflict refusal apart from the
  * other ways an end-of-picture can fail.
  *
- * Needs: a running daemon, DISPLAY, and TVA_VA_SPS_SYNTH=1 so the synthetic
- * path is taken.
+ * Needs: a running daemon and DISPLAY.  H.264 parameter-set recovery runs by
+ * default (no TVA_VA_SPS_SYNTH required).
  *
  * Usage: tva_va_conflict_test conflict|same
  * Exit:  0 the expected diagnostic was (or was not) produced, 1 otherwise,
@@ -117,5 +117,14 @@ int main(int argc, char **argv)
     printf("  case=%s vaEndPicture=%s diagnostic(multi_slice_conflict)=%s -> %s\n",
            conflict ? "conflict" : "same", vaErrorStr(st), joined,
            ok ? "PASS" : "FAIL");
+
+    /* Close VA and the link cleanly before exit: without vaTerminate() the
+     * daemon tears down the MediaCodec session asynchronously on socket EOF,
+     * and a test launched milliseconds later can race codec teardown. */
+    vaDestroyContext(dpy, ctx);
+    vaDestroySurfaces(dpy, surf, 2);
+    vaDestroyConfig(dpy, cfg);
+    vaTerminate(dpy);
+    XCloseDisplay(x);
     return ok ? 0 : 1;
 }

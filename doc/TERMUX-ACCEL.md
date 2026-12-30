@@ -10,6 +10,11 @@
 > HEVC 参数集合成器接入驱动、AV1 的 ffmpeg 路径（`TVA_VA_PS_FILE=<IVF>`）、
 > H.264/HEVC 编码后端真机验证、Chrome 驱动适配（`scripts/chrome-tva.sh`）。
 > **当前状态以根目录 `HANDOFF.md` 与 `使用文档.md` §2 为准**；剩余工作见 `NEXT-AGENT.md`。
+> **2026-12-31 注**：H.264 参数集恢复已默认开启（不再需要 `TVA_VA_SPS_SYNTH`；`=0` 可关闭，
+> `TVA_VA_PS_FILE` 单独即可生效），并接入 slice header parser（`pps_id`、`override=1` 的精确
+> L0/L1）；`override=0` 且 l0=0 的流仍按红线 fail-closed。驱动已实现最小 VPP（`scale_vaapi`）
+> 与本地 surface/copy/lock/sync/PutSurface，`check-coverage` 达 `69 PASS, 0 FAIL, 0 UNIMPL,
+> 2 UNSUPP`（MF 按 `va.h` 规范返回 `UNIMPLEMENTED`）。本文第 8 章及以后的历史轮次文字保留原貌。
 
 ## 目录
 
@@ -1627,7 +1632,7 @@ vaapi/tva_va_smoke testdata/av1_4k.ivf 3840 2160 av1
 |---|---|---|
 | `TVA_VA_DEBUG=1` | 驱动侧 trace（geometry、stored frame、sps inputs） | 关 |
 | `TVA_MC_TRACE=1` | daemon 侧每次入队与每次 dequeueOutputBuffer | 关 |
-| `TVA_VA_SPS_SYNTH=1` | 打开 H.264 SPS/PPS 合成 | **关** |
+| `TVA_VA_SPS_SYNTH=0` | 关闭 H.264 SPS/PPS 自动恢复（默认已开启，`SPS_SYNTH=1` 兼容空操作） | 默认自动恢复 |
 | `TVA_VA_SLOT_BYTES` | 下行槽，4K 需 ≥ 12,441,600 | 默认值 |
 | `DMD_NO_LOW_LATENCY` / `DMD_NO_PICTURE_ORDER` | 关闭两个高通私有键 | 不设 |
 

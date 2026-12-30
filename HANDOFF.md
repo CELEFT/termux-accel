@@ -1,6 +1,6 @@
 # termux-accel 交接说明
 
-> 重写于 2026-12-30 · 分支 `debug/ffmpeg-syncsurface-stall` · HEAD `17ecfc0`
+> 重写于 2026-12-30 · 2026-12-31 更新 VA-API Phase 1/3 实测状态 · 分支 `debug/ffmpeg-syncsurface-stall`
 > 旧版 HANDOFF（2026-09-30，协议 v2 刚完成时）的状态描述已全部过期，已由本文件取代。
 > 完整历史与诊断过程见 `doc/TERMUX-ACCEL.md`；使用者操作手册见 `使用文档.md`。
 
@@ -50,11 +50,22 @@ export LIBVA_DRIVERS_PATH=$PWD/vaapi LIBVA_DRIVER_NAME=tva DISPLAY=:0 TVA_VA_SLO
 
 | 编码 | 环境变量 | stored 帧数 |
 |---|---|---|
-| H.264 720p | `TVA_VA_SPS_SYNTH=1 TVA_VA_PS_FILE=testdata/h264_baseline.h264` | 90 |
-| HEVC 2K / 4K | `TVA_VA_PS_FILE=<对应 .h265>` | 30 / 30 |
-| AV1 2K | `TVA_VA_PS_FILE=testdata/av1_2k.ivf` | 30 |
-| AV1 4K 真实视频 | `TVA_VA_PS_FILE=samples/real_av1_4k_60f.ivf` | 60 |
+| H.264 720p | 仅 `TVA_VA_PS_FILE=testdata/h264_baseline.h264`（无需 `SPS_SYNTH`）；或仅 `TVA_VA_PS_L0=2` | 90 / 90 |
+| H.264 720p 无 env | 无 | 0（fail-closed `l0_default_unavailable`，粘性 fail-fast） |
+| HEVC 2K / 4K / 720p | 仅 `TVA_VA_PS_FILE=<对应 .h265>`；无 env 为 0（`reason=ps_unavailable` 立即拒） | 30 / 30 / 90 |
+| AV1 2K / 4K 真实 | 仅 `TVA_VA_PS_FILE=<对应 ivf>`（AV1 无 env 为 0） | 30 / 60 |
 | VP8 / VP9 | 无 | 90 / 90 |
+
+**2026-12-31 其它实测补充**：
+- `make -C vaapi check-coverage`（无需 daemon）：`69 PASS, 0 FAIL, 0 UNIMPL, 2 UNSUPP`
+  （非 MF 入口不再返回 `UNIMPLEMENTED`；MF 按 `va.h` 规范保留 `UNIMPLEMENTED` 并验证通过；
+  2 个 `UNSUPP` 是 `ExportSurfaceHandle`/`AcquireBufferHandle` 的 `UNSUPPORTED_MEMORY_TYPE`）。
+- 最小 VPP（`VAProfileNone`/`VAEntrypointVideoProc`、NV12 缩放/裁剪/背景填充）像素级验证通过：
+  纯 VPP `scale_vaapi=640:360` 30/30 帧（MAD 0.46–0.48）；H.264 硬解→VPP→下载 90/90 帧
+  （mean MAD 0.453）。纯解码下载（`hwdownload`，`-hwaccel_output_format vaapi`）H.264 与 VP9
+  各 90 帧与软解 `luma MAD = 0.00` 逐像素一致。
+- 新增本地 API：`Lock/UnlockSurface`、`SyncSurface2`、`SyncBuffer`、`vaCopy`、`vaPutSurface`(X11)、
+  `Get/PutImage` 修正、display/subpicture/CreateBuffer2/QueryProcessingRate 明确规范码。
 
 判定纪律：**不看 ffmpeg exit code，不看 `frame=`**——软解回落也会给 0 帧。
 AV1 输入不要再强制 `-f av1`，按 `使用文档.md` §7.2 的命令直接 `-i <ivf>`。
@@ -65,8 +76,9 @@ AV1 输入不要再强制 `-f av1`，按 `使用文档.md` §7.2 的命令直接
   选中 `VaapiVideoDecoder`（about:gpu 列出 9 个 profile）。
 - `vaQueryConfigAttributes` 已返回 `VAConfigAttribRTFormat`（Chrome 否则丢弃全部 profile）。
 - **播放仍然回退软解**：`VaapiVideoDecoder::CreateFrame()` 调用
-  `vaExportSurfaceHandle`，`vaapi/tva_va.c:2996` 目前返回
-  `VA_STATUS_ERROR_UNIMPLEMENTED`。这是下一步 P0。
+  `vaExportSurfaceHandle`，`tva_ExportSurfaceHandle` 目前返回
+  `VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE`（不再返回 `UNIMPLEMENTED`，但没有真实 dma-buf fd
+  同样无法创建 NativePixmap）。接入真实 dma-buf fd 导出仍是下一步 P0（Phase 2）。
 
 ---
 
@@ -117,7 +129,7 @@ AV1 输入不要再强制 `-f av1`，按 `使用文档.md` §7.2 的命令直接
 2. **D2 fd 下发 ABI**：现有握手只传 memfd/eventfd 三个 fd。需拍板：扩 ABI
    （注意版本协商纪律，见 `include/accel.h` 的 `_Static_assert` 约束）还是另开
    socket。`dma_heap/*` 在容器内写打开被 SELinux 拒绝，所以只能由原生侧代分配。
-3. **D3 驱动导出**：实现 `vaapi/tva_va.c:2996` 的 `vaExportSurfaceHandle`，
+3. **D3 驱动导出**：实现 `tva_ExportSurfaceHandle`（`vaapi/tva_va.c`），
    对 `VA_EXPORT_SURFACE_READ_ONLY` + `DRM_PRIME_2` 返回符合 libva 结构的
    `VADRMPRIMESurfaceDescriptor`（fd、fourcc、stride、offset、size）。
 4. **D4 应用 import 验证**：mpv / ffmpeg `hwdownload` / Chrome 能读到非零画面。
@@ -132,7 +144,9 @@ AV1 输入不要再强制 `-f av1`，按 `使用文档.md` §7.2 的命令直接
 | fence | `fence` 字段恒 0 占位；零拷贝后必须补，否则可能读到半帧 |
 | 参数集/码流边界 | AV1：每 TU 恰显示一帧、不支持 hidden-only TU、一次 context 只解析一次 IVF；HEVC：tiles / SPS 级 RPS 表等合成器表达不了的流退回原始 PS 透传；VP8 的 ffmpeg 路径依赖重建帧前缀；不支持 4K 以上 |
 | AV1 合成器 | `tva_av1_obu.c` / `tva_av1_frame.c` 已独立测试但未接入驱动（VA-API 不提供 `refresh_frame_flags` / `RefOrderHint` 等字段） |
-| slice header parser | 未实现（仅影响 H.264 合成路径的 PPS 自动恢复） |
+| slice header parser | **已实现并接入驱动**：提供 `pps_id` 与 `override=1` 时的精确 L0/L1；`override=0` 且 VA l0=0 的 PPS 默认 L0 在 VA-API 下结构性不可得，仍 fail-closed |
+| H.264/HEVC/AV1 无 env ffmpeg | H.264 默认自动恢复参数集（in-band SPS/PPS 直通）；`override=0` L0=0 未知、HEVC extras、AV1 序列字段仍按红线 fail-closed（见 `doc/VAAPI-FULL-AND-VKVIDEO-DESIGN.md` Phase 1） |
+| VPP / 驱动 API 覆盖 | 最小 VPP（NV12 缩放/裁剪/背景填充）与本地 surface/copy/lock/sync/PutSurface 已实现；非 MF 入口 0 个 `UNIMPLEMENTED`；VPP 附加滤镜与 dma-buf 导出未实现 |
 
 ### P2 —— 性能（先测再优化）
 

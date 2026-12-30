@@ -1,6 +1,6 @@
 # 任务书：termux-accel 剩余工作
 
-> 重写于 2026-12-30 · 分支 `debug/ffmpeg-syncsurface-stall` · HEAD `17ecfc0`
+> 重写于 2026-12-30 · 2026-12-31 同步参数集与 API 覆盖进度 · 分支 `debug/ffmpeg-syncsurface-stall`
 > 上一版（2026-09-30）的任务 P0「让真实解码跑通」与 P0.6 编码、P1/P2 中的
 > 大部分已经完成并真机验证。本文件只保留**当前仍然成立**的约束和剩余任务。
 > 现状与已完成项见 `HANDOFF.md`，操作命令见 `使用文档.md`。
@@ -18,9 +18,11 @@ ARM64 PRoot + Termux 原生侧 daemon。
 | 守护进程（单实例、优雅退出、降级、后端选择） | ✅ 已验证 |
 | `vdec.mediacodec` 解码后端 | ✅ 真机实测：H.264/HEVC/AV1/VP8/VP9 全通过 |
 | `venc.mediacodec` 编码后端 + 驱动编码入口 | ✅ 真机实测：H.264 720p 30/30 |
-| 参数集合成/解析器与离线单测（7 套） | ✅ 全部 PASS |
+| 参数集合成/解析器与离线单测（`check-vaapi` 8 套） | ✅ 全部 PASS |
+| VA-API 非 MF 入口覆盖（`check-coverage`） | ✅ `69 PASS, 0 FAIL, 0 UNIMPL, 2 UNSUPP`（MF 按规范返回 UNIMPLEMENTED） |
+| 最小 VPP（`scale_vaapi` NV12 缩放）与本地 surface/copy/lock/PutSurface | ✅ 已实现并做像素级验证 |
 | Chrome 加载驱动并选中 `VaapiVideoDecoder` | ✅ 已通（`scripts/chrome-tva.sh`） |
-| `vaExportSurfaceHandle` / dma-buf 导出 | ❌ **未实现（唯一实质阻塞）** |
+| `vaExportSurfaceHandle` / dma-buf 导出 | ❌ **未实现（唯一实质阻塞；现返回 `UNSUPPORTED_MEMORY_TYPE` 而非 UNIMPLEMENTED）** |
 | fence | ❌ 恒 0 占位 |
 
 **第一条命令（别改代码，先重跑基线）：**
@@ -68,7 +70,8 @@ daemon 才生效，驱动 `.so` 不用。
 
 现状：Chrome 已能加载 tva 驱动并选中 `VaapiVideoDecoder`（`使用文档.md` §7.3），
 但 `VaapiVideoDecoder::CreateFrame()` 调 `vaExportSurfaceHandle`，
-`vaapi/tva_va.c:2996` 返回 `VA_STATUS_ERROR_UNIMPLEMENTED` → 回退软解。
+`tva_ExportSurfaceHandle` 返回 `VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE`（无真实 dma-buf fd）→ 回退软解。
+注：D1（`build-ndk/ahbprobe`）必须在 Termux 原生侧 shell 运行，PRoot 内看不到 `/data/data/com.termux`。
 
 `doc/VIDEOPIPE-DESIGN.md` 的依赖顺序仍然有效：
 
@@ -87,7 +90,7 @@ daemon 才生效，驱动 `.so` 不用。
   所以 dma-buf 只能由原生侧分配再下发。
 
 **P0.3 D3 实现 `vaExportSurfaceHandle`**
-- 文件：`vaapi/tva_va.c:2996`。
+- 文件：`vaapi/tva_va.c`（函数 `tva_ExportSurfaceHandle`）。
 - 至少支持 `VA_EXPORT_SURFACE_READ_ONLY` + `VA_EXPORT_SURFACE_SEPARATE_LAYERS`
   与 `DRM_PRIME_2`：返回 `VADRMPRIMESurfaceDescriptor`（fd、fourcc、stride、offset、
   size、layer 数量）。注意描述符内 fd 的归属（libva 调用方会 close，驱动要 dup 或
@@ -116,8 +119,11 @@ memfd 环；真正的零拷贝还需要把 daemon 输出改接 Surface/ImageRead
   - 不支持 4K 以上、多层/多 slice 的参数集合成。
   - `tva_av1_obu.c` / `tva_av1_frame.c` 已独立测试但未接入驱动
     （VA-API 不提供 `refresh_frame_flags` / `RefOrderHint`）。
-  - slice header parser 未实现（H.264 合成路径无法自动恢复 PPS 默认 L0）。
-  - H.264 合成路径仍需显式 `TVA_VA_PS_L0`，`have_pic` 生命周期已测（每帧都提交）。
+  - slice header parser 已实现并接入驱动（`pps_id`、`override=1` 精确 L0/L1）；但 `override=0`
+    时 PPS 默认 L0 不在 slice 里、ffmpeg 又常报 0，**无法**从 VA-API 恢复，须保持 fail-closed。
+  - H.264 参数集恢复默认开启（不再需要 `TVA_VA_SPS_SYNTH`；`=0` 关闭；in-band SPS/PPS 直通），
+    无 env 典型流仍需 `TVA_VA_PS_FILE` 或显式 `TVA_VA_PS_L0`；HEVC/AV1 的 ffmpeg 路径仍需
+    `TVA_VA_PS_FILE`（VA-API 不含 HEVC extras 与 AV1 序列/refresh 字段，硬约束禁止猜值）。
 
 ### P2 —— 其他后端与性能（先测再优化）
 
@@ -132,7 +138,8 @@ memfd 环；真正的零拷贝还需要把 daemon 输出改接 Surface/ImageRead
 
 ## §3 验收标准
 
-1. `make -C vaapi check-vaapi` 全 PASS（当前 7 套）。
+1. `make -C vaapi check-vaapi` 全 PASS（当前 8 套）与 `make -C vaapi check-coverage` 全 PASS
+   （当前 69 PASS / 0 FAIL / 0 UNIMPL / 2 UNSUPP）。
 2. 真机 smoke 矩阵（`HANDOFF.md` §1.1）保持全 PASS。
 3. `make -C vaapi`、`make` 构建 0 警告（`-Wall -Wextra -std=c11`）。
 4. `make syntax-backends` 保持干净。
@@ -163,7 +170,7 @@ memfd 环；真正的零拷贝还需要把 daemon 输出改接 Surface/ImageRead
 termux-accel/
 ├── HANDOFF.md / 使用文档.md / README.md     现状与操作手册
 ├── include/tva.h / include/accel.h            环与 ABI（D2 要动这里）
-├── vaapi/tva_va.c                             vaExportSurfaceHandle 在 2996 行附近
+├── vaapi/tva_va.c                             VA-API 驱动（含本地 VPP、参数集恢复、导出接口）
 ├── vaapi/tva_link.c                           容器侧 fd/环传输
 ├── tools/ahbprobe.c                           D1 探针（原生侧运行）
 ├── tools/drm_shim_tva.c                       Chrome 的 libdrm 垫片

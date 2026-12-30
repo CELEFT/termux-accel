@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <va/va.h>
 
+size_t tva_h264_build_sps_pps_ex(const VAPictureParameterBufferH264 *, int, int,
+                                 unsigned int, VAProfile, uint8_t *, size_t);
 size_t tva_h264_build_sps_pps(const VAPictureParameterBufferH264 *, int, int,
                               VAProfile, uint8_t *, size_t);
 
@@ -516,6 +518,37 @@ int main(void)
         for (size_t k = 0; k < need; k++)
             if (guard[k] != 0xA5) clean = 0;
         check("CAP-ONE-SHORT", clean, "refused, buffer untouched");
+    }
+
+    /* pps_id variants: non-zero pic_parameter_set_id must land in the PPS and
+     * the PPS must still reference sps_id 0 (the SPS this builder emits). */
+    {
+        unsigned ids[] = { 1, 7, 255 };
+        for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+            base(&p);
+            uint8_t ob[512], g[64];
+            memset(ob, 0, sizeof ob);
+            size_t n = tva_h264_build_sps_pps_ex(&p, 2, 1, ids[i],
+                        VAProfileH264High, ob, sizeof ob);
+            size_t gn = n ? builder_pps(ob, n, g, sizeof g) : 0;
+            struct pps_info pi = { 999, 999, -1, -1 };
+            int ok = gn && parse_pps_full(g, gn, &pi) == 0 &&
+                     pi.pps_id == ids[i] && pi.sps_id == 0 &&
+                     pi.l0 == 2 && pi.l1 == 1;
+            char d[96];
+            snprintf(d, sizeof d, "pps_id=%u sps_id=%u l0=%d l1=%d",
+                     pi.pps_id, pi.sps_id, pi.l0, pi.l1);
+            check("PPS-ID-EX-ROUNDTRIP", ok, d);
+        }
+        /* Out-of-range pps_id (256 > 255) refuses atomically. */
+        uint8_t guard[128];
+        memset(guard, 0x5A, sizeof guard);
+        size_t r = tva_h264_build_sps_pps_ex(&p, 2, 0, 256,
+                    VAProfileH264High, guard, sizeof guard);
+        int clean = (r == 0);
+        for (size_t k = 0; k < sizeof guard; k++)
+            if (guard[k] != 0x5A) clean = 0;
+        check("PPS-ID-256-REFUSED-ATOMIC", clean, r ? "not refused" : "clean");
     }
 
     printf("\n  %s\n", fails ? "RESULT: FAIL" : "RESULT: PASS");

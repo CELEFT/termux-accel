@@ -143,12 +143,19 @@ static uint32_t profile_idc_of(VAProfile p, int *chroma_base)
  * caller must then leave the stream alone rather than hand MediaCodec a SPS
  * that contradicts the slices.
  */
-size_t tva_h264_build_sps_pps(const VAPictureParameterBufferH264 *pic,
-                              int num_ref_l0_default_minus1,
-                              int num_ref_l1_default_minus1,
-                              VAProfile profile,
-                              uint8_t *out, size_t cap)
+size_t tva_h264_build_sps_pps_ex(const VAPictureParameterBufferH264 *pic,
+                                 int num_ref_l0_default_minus1,
+                                 int num_ref_l1_default_minus1,
+                                 unsigned int pps_id,
+                                 VAProfile profile,
+                                 uint8_t *out, size_t cap)
 {
+    /* pic_parameter_set_id is ue(v) in [0, 255] (H.264 7.3.2.2).  The SPS this
+     * builder emits always has seq_parameter_set_id 0 and the PPS references
+     * it, so only the PPS's own id is variable (recovered from the slice
+     * header by tva_h264_slice.c). */
+    if (pps_id > 255)
+        return 0;
     /* Contract: NULL inputs or a zero-capacity output are caller errors, and
      * the output buffer is only written when the whole SPS+PPS pair succeeded.
      * A partial parameter set is worse than none - a caller that trusted the
@@ -245,7 +252,7 @@ size_t tva_h264_build_sps_pps(const VAPictureParameterBufferH264 *pic,
     /* ------------------------------------------------------------- PPS --- */
     memset(rbsp, 0, sizeof(rbsp));
     bw_init(&w, rbsp, sizeof(rbsp));
-    bw_ue(&w, 0);                                    /* pps id             */
+    bw_ue(&w, pps_id);                               /* pps id             */
     bw_ue(&w, 0);                                    /* sps id             */
     bw_bit(&w, pic->pic_fields.bits.entropy_coding_mode_flag);
     bw_bit(&w, pic->pic_fields.bits.pic_order_present_flag);
@@ -295,4 +302,15 @@ size_t tva_h264_build_sps_pps(const VAPictureParameterBufferH264 *pic,
 
     memcpy(out, final, total);        /* only now is the output touched */
     return total;
+}
+
+size_t tva_h264_build_sps_pps(const VAPictureParameterBufferH264 *pic,
+                              int num_ref_l0_default_minus1,
+                              int num_ref_l1_default_minus1,
+                              VAProfile profile,
+                              uint8_t *out, size_t cap)
+{
+    return tva_h264_build_sps_pps_ex(pic, num_ref_l0_default_minus1,
+                                     num_ref_l1_default_minus1, 0, profile,
+                                     out, cap);
 }

@@ -146,6 +146,23 @@ static void test_roundtrip(void)
           h.l0_active_minus1 == 1 && h.l1_active_minus1 == 2,
           "B override l0/l1 read back");
 
+    /* Non-zero pic_parameter_set_id + override with l0=0: the exact case the
+     * driver handles from slice_override without needing a PPS file. */
+    memset(&w, 0, sizeof(w));
+    bw_ue(&w, 0);                   /* first_mb_in_slice */
+    bw_ue(&w, 0);                   /* slice_type = P */
+    bw_ue(&w, 5);                   /* pic_parameter_set_id = 5 */
+    bw_u(&w, 4, 0);                 /* frame_num */
+    bw_u(&w, 4, 0);                 /* pic_order_cnt_lsb */
+    bw_u(&w, 1, 1);                 /* num_ref_idx_active_override_flag = 1 */
+    bw_ue(&w, 0);                   /* num_ref_idx_l0_active_minus1 = 0 */
+    CHECK(make_nal(nal, &n, 0x21, &w) == 0, "build P pps_id=5 override l0=0");
+    CHECK(tva_h264_slice_parse(nal, n, &poc0_sps, &h) == 0,
+          "parse pps_id=5 override");
+    CHECK(h.pic_parameter_set_id == 5 && h.has_override == 1 &&
+          h.l0_active_minus1 == 0,
+          "pps_id=5 and override l0=0 exact (not ambiguous)");
+
     memset(&w, 0, sizeof(w));
     build_idr_slice(&w);
     CHECK(make_nal(nal, &n, 0x65, &w) == 0, "build IDR nal (hdr 0x65)");

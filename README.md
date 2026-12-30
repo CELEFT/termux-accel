@@ -44,6 +44,7 @@ ffmpeg / mpv / 任意 VA-API 应用
 # 驱动与离线单元测试（无需设备）
 make -C vaapi all
 make -C vaapi check-vaapi
+make -C vaapi check-coverage   # VA-API 入口覆盖审计（需 DISPLAY，无需 daemon）
 
 # 需要：acceld 在 Termux 原生侧运行，容器内 DISPLAY 可用
 export LIBVA_DRIVERS_PATH=$PWD/vaapi LIBVA_DRIVER_NAME=tva
