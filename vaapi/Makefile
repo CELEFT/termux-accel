@@ -157,6 +157,17 @@ test-vp8: $(OBJ)/tva_vp8_frame.o
 	$(OBJ)/tva_vp8_frame_test
 .PHONY: test-vp8
 
+# H.264 slice header parser.  Standalone for now; integrated into the driver
+# only to tag the override source (Phase 1), see tva_h264_slice.h.
+$(OBJ)/tva_h264_slice.o: tva_h264_slice.c tva_h264_slice.h | $(OBJ)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+test-h264-slice: $(OBJ)/tva_h264_slice.o
+	$(CC) $(CFLAGS) -o $(OBJ)/tva_h264_slice_test tva_h264_slice_test.c \
+	    $(OBJ)/tva_h264_slice.o $(LIBS)
+	$(OBJ)/tva_h264_slice_test
+.PHONY: test-h264-slice
+
 # HEVC parameter-set parser: turns a stream's own VPS/SPS/PPS into the
 # synthesiser's inputs and proves the rebuild is byte-exact.
 $(OBJ)/tva_hevc_parse.o: tva_hevc_parse.c tva_hevc_parse.h tva_hevc_ps.h | $(OBJ)
@@ -169,6 +180,6 @@ test-hevc-parse: $(OBJ)/tva_hevc_parse.o $(OBJ)/tva_hevc_ps.o
 .PHONY: test-hevc-parse
 
 # Every standalone check that needs no device.  A failing test stops the run.
-check-vaapi: test-pps test-av1 test-av1-frame test-av1-stream test-hevc test-hevc-parse test-vp8
+check-vaapi: test-pps test-av1 test-av1-frame test-av1-stream test-hevc test-hevc-parse test-vp8 test-h264-slice
 	@echo "check-vaapi: all standalone tests passed"
 .PHONY: check-vaapi

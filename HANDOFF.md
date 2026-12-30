@@ -24,7 +24,7 @@ TMOE Debian 13 ARM64 PRoot 容器 + Termux 原生侧 `acceld`（`build-ndk/accel
 
 ```sh
 make -C vaapi check-vaapi
-# → 7 套（pps / av1 / av1-frame / av1-stream / hevc / hevc-parse / vp8）全 PASS
+# → 8 套（pps / av1 / av1-frame / av1-stream / hevc / hevc-parse / vp8 / h264-slice）全 PASS
 
 export LIBVA_DRIVERS_PATH=$PWD/vaapi LIBVA_DRIVER_NAME=tva DISPLAY=:0 TVA_VA_SLOT_BYTES=13000000
 ```
@@ -183,7 +183,7 @@ termux-accel/
 ```sh
 cd /home/CELEFT/dsh/qq/termux-accel
 git status --short                 # 应为干净
-make -C vaapi check-vaapi          # 离线 7 套
+make -C vaapi check-vaapi          # 离线 8 套
 # 确认 daemon 在跑；没有则按 使用文档.md §5 在 Termux 原生侧启动
 pgrep -a acceld
 LIBVA_DRIVERS_PATH=$PWD/vaapi LIBVA_DRIVER_NAME=tva DISPLAY=:0 TVA_VA_SLOT_BYTES=13000000 \

@@ -80,9 +80,19 @@ UNSUPP  vaCreateConfig(None/VideoProc)  (即 VPP 未实现)
 
 ### Phase 1 —— 参数集自给（取消环境变量依赖）
 
-1. 实现 H.264 slice header parser，自动推导 PPS 默认值（去掉 `TVA_VA_PS_L0` 依赖）。
-2. HEVC 从 VA picture/slice 参数生成 VPS/SPS/PPS（复用 `tva_hevc_ps.c` + extras）。
-3. AV1 补齐可从 VA 参数推导的字段，明确不可推导字段的策略（拒绝 or 可选 PS 文件）。
+> 纠错（与 `doc/TERMUX-ACCEL.md` §3 硬约束一致）：H.264 的 PPS
+> `num_ref_idx_l0_default_active_minus1` **无法**从 slice header 反推——`override=0`
+> 时 active 数在 PPS 里、不在 slice 里；`override=1` 时 slice 里只有当片覆盖值。
+> 因此 H.264 的 L0 默认值在 ffmpeg VA-API 路径下是结构性不可得的，只能 fail-closed
+> （`TVA_VA_PS_FILE` / `TVA_VA_PS_L0` 兜底）。不能靠解析 slice 消除它。
+
+1. **H.264 slice header parser（已实现，待接线）**：`vaapi/tva_h264_slice.c/h`
+   + `tva_h264_slice_test.c`（`make -C vaapi test-h264-slice`，已并入 `check-vaapi`）。
+   产出 `override` 标志与（`override=1` 时）切片声明的 active 值，用于
+   交叉校验 VA 上报值、检测多 slice 冲突、诊断 `pps_id`；**不**伪造 PPS 默认值。
+2. **HEVC**：从 `VAPictureParameterBufferHEVC`/`VASliceParameterBufferHEVC` 字段
+   重建 VPS/SPS/PPS（复用 `tva_hevc_ps.c`），目标是去掉 `TVA_VA_PS_FILE` 依赖。
+3. **AV1**：补齐可从 VA 参数推导的字段，明确不可推导字段的策略（拒绝或可选 PS 文件）。
 4. 验收：同一组测试码流在**不设任何 `TVA_VA_*` 环境变量**下 ffmpeg/smoke 全通过
    （`TVA_VA_PS_FILE` 仅作为不可推导流的显式兜底）。
 
