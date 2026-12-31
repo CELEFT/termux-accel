@@ -3429,14 +3429,22 @@ static VAStatus h264_recover_ps(struct tva_va_driver *d, struct tva_va_context *
                     DBG("H264_PPS_REBUILD_REFUSED: reason=no_slice_params");
             return pic_fail(d, c);
                 }
-                if (!strcmp(l0_src, "vaapi_slice") && l0 == 0) {
+                /* I slices carry no reference list at all: the VA slice
+                 * parameters leave num_ref_idx_l0/l1_active_minus1 at 0 (and
+                 * Chrome submits 0 there, because the syntax element does
+                 * not exist for I slices).  Reading that as "PPS default
+                 * unknown" made every I-only picture from Chrome fail and
+                 * killed the whole decode.  Only P/B slices reference the
+                 * PPS defaults, so only those need the fail-closed check. */
+                const int is_intra_slice = sh_ok && sh.is_i;
+                if (!is_intra_slice && !strcmp(l0_src, "vaapi_slice") && l0 == 0) {
                     DBG("H264_PPS_REBUILD_REFUSED: reason=l0_default_unavailable "
                         "reported=0 pps_id=%u override=%d source=%s "
                         "hint=set TVA_VA_PS_FILE to the stream (or TVA_VA_PS_L0 to its PPS default)",
                         pps_id, sh_ok ? (int)sh.has_override : -1, l0_src);
             return pic_fail(d, c);
                 }
-                if (l1 < 0 || l1 > 31) {
+                if (!is_intra_slice && (l1 < 0 || l1 > 31)) {
                     DBG("H264_PPS_REBUILD_REFUSED: reason=l1_default_unavailable "
                         "reported=%d pps_id=%u source=%s", l1, pps_id, l0_src);
             return pic_fail(d, c);
@@ -4374,6 +4382,12 @@ static VAStatus tva_InitContext(VADriverContextP ctx)
     if (!d) return VA_STATUS_ERROR_ALLOCATION_FAILED;
 
     ctx->pDriverData = d;
+    /* calloc gives link.fd == 0, which is a VALID descriptor - stdin.
+     * tva_va_link_open() sets it to -1, but it is called lazily; a context
+     * that is terminated before the first link lookup used to close fd 0
+     * from tva_va_link_close() (confirmed with Chrome: its close() override
+     * aborts the GPU process on an fd Chrome owns). */
+    d->link.fd = -1;
     ctx->version_major = VA_MAJOR_VERSION;
     ctx->version_minor = VA_MINOR_VERSION;
 

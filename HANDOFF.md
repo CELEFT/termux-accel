@@ -52,7 +52,7 @@ export LIBVA_DRIVERS_PATH=$PWD/vaapi LIBVA_DRIVER_NAME=tva DISPLAY=:0 TVA_VA_SLO
 | 编码 | 环境变量 | stored 帧数 |
 |---|---|---|
 | H.264 720p | 仅 `TVA_VA_PS_FILE=testdata/h264_baseline.h264`（无需 `SPS_SYNTH`）；或仅 `TVA_VA_PS_L0=2` | 90 / 90 |
-| H.264 720p 无 env | 无 | 0（fail-closed `l0_default_unavailable`，粘性 fail-fast） |
+| H.264 720p 无 env | 无 | 3（I 帧可解；首个 P slice 拒 `l0_default_unavailable`，粘性 fail-fast） |
 | HEVC 2K / 4K / 720p | 仅 `TVA_VA_PS_FILE=<对应 .h265>`；无 env 为 0（`reason=ps_unavailable` 立即拒） | 30 / 30 / 90 |
 | AV1 2K / 4K 真实 | 仅 `TVA_VA_PS_FILE=<对应 ivf>`（AV1 无 env 为 0） | 30 / 60 |
 | VP8 / VP9 | 无 | 90 / 90 |
@@ -82,17 +82,28 @@ export LIBVA_DRIVERS_PATH=$PWD/vaapi LIBVA_DRIVER_NAME=tva DISPLAY=:0 TVA_VA_SLO
 判定纪律：**不看 ffmpeg exit code，不看 `frame=`**——软解回落也会给 0 帧。
 AV1 输入不要再强制 `-f av1`，按 `使用文档.md` §7.2 的命令直接 `-i <ivf>`。
 
-### 1.3 Chrome 路径（2026-12-27/30，见 `使用文档.md` §7.3）
+### 1.3 Chrome 路径（2026-12-27/30/31，见 `使用文档.md` §7.3）
 
 - `scripts/chrome-tva.sh` + `tools/drm_shim_tva.c` 已能让 Chrome 加载 tva 驱动并
   选中 `VaapiVideoDecoder`（about:gpu 列出 9 个 profile）。
 - `vaQueryConfigAttributes` 已返回 `VAConfigAttribRTFormat`（Chrome 否则丢弃全部 profile）。
-- **导出已就绪，但 Chrome 实播未复测**：`vaExportSurfaceHandle(DRM_PRIME_2)` 现返回
-  真实 dma-buf fd（原生 daemon 经 AHardwareBuffer 分配、`SCM_RIGHTS` 下发；无 daemon 或
-  `TVA_VA_DMABUF=0` 时仍返回 `UNSUPPORTED_MEMORY_TYPE`）。已用 `check-export`、ffmpeg
-  `hwdownload` 与 mpv 验证导出 fd 可读回正确画面；**尚未**跑真实 `scripts/chrome-tva.sh`
-  确认 `VaapiVideoDecoder::CreateFrame()`/NativePixmap 接受该线性 NV12 dma-buf，也尚未补
-  fence 与真零拷贝。下一步 P0 见 §3。
+- **Chrome 实播已进入 VA-API 解码路径（2026-12-31）**：本地 H.264 MP4 在
+  `--use-angle=vulkan --use-vulkan` + feature 集下，驱动收到 `CreateContext`、
+  `CreateSurfaces2`、`RenderPicture`（265 次/10s）、`ExportSurfaceHandle`（22 个
+  surface 升级 dma-buf，fd 真实可用），`stored frame` 持续增长，视频正常播放。
+  两个真 bug 在过程中修掉：
+  1. `h264_recover_ps()` 对 I slice（无参考列表）也要求 L0≠0 → Chrome 每个 IDR
+     都被拒（`l0_default_unavailable`）；现在只对 P/B 做 fail-closed。
+  2. `tva_InitContext()` 里 `calloc` 后 `link.fd == 0`（合法 fd = stdin）；从未
+     `tva_va_link_open()` 的 context 在 `vaTerminate` 时会 `close(0)`，Chrome 的
+     `close()` 覆盖层发现 fd 0 被其 ScopedFD 拥有 → 直接 abort GPU 进程
+     （日志 `Crashing due to FD ownership violation`）。现初始化为 -1。
+  - **剩余**：(a) Vulkan 合成路径下 video 层显示为纯绿（0,124,0）——
+    画布 `drawImage(video)` 读回的像素正确（avg 122/130/126，testsrc2 色条），
+    说明解码/导出数据正确，问题在合成器对线性 NV12 dma-buf 的采样/导入；
+    (b) 默认 GL 路径不再崩，但 `PickDecoderOutputFormat` 初始化 ImageProcessor
+    后解码器被销毁（回落软解），原因未查；(c) fence 仍为 0，真零拷贝未做。
+    (d) 若 PPS 默认 L0=0（常见），Chrome 报 0 与 ffmpeg 一样落入歧义拒绝。
 
 ---
 

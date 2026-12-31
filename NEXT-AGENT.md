@@ -87,11 +87,15 @@ daemon 才生效，驱动 `.so` 不用。
 
 **下一步（按顺序）**：
 
-**P0.1 Chrome 实播验证**
-- 在原生侧重启带 AHB 的 daemon，用 `scripts/chrome-tva.sh` 播放真实视频，确认
-  `VaapiVideoDecoder::CreateFrame()`/NativePixmap 接受该线性 NV12 dma-buf。
-- 判据：about:gpu 选中 `VaapiVideoDecoder`；播放时驱动 trace 有解码/导出；画面正确。
-- 若 Chrome 拒绝（如需要 modifier/tiling 或特定 usage），记录其 gbm/EGL 导入要求再补。
+**P0.1 Chrome 实播验证（2026-12-31 已进入 VA-API 解码，未收尾）**
+- 已确认：Vulkan 合成路径（`--use-angle=vulkan --use-vulkan` + feature 集）下
+  `VaapiVideoDecoder::CreateFrame()` 接受线性 NV12 dma-buf；`CreateContext` /
+  `CreateSurfaces2` / `RenderPicture`（265 次）/ `ExportSurfaceHandle`（22 个）
+  全走通，`stored frame` 增长，视频播放。已修两个驱动 bug（I slice 的 L0 检查、
+  `link.fd` 未初始化导致 Terminate 关 fd 0 撞 Chrome FD ownership 检查）。
+- 剩余：Vulkan 合成下 video 层显示纯绿（画布 drawImage 像素正确 → 解码/导出对，
+  问题在合成器采样线性 NV12 dma-buf）；默认 GL 路径不再崩但 ImageProcessor 初始化后
+  回落软解；PPS 默认 L0=0 的流仍 fail-closed。
 
 **P0.2 fence / 同步**
 - 目前 `fence=0`，只保证 `vaSyncSurface` 返回后 CPU 已将像素写入 dma-buf 后备。
