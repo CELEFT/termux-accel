@@ -44,7 +44,7 @@ export LIBVA_DRIVERS_PATH=$PWD/vaapi LIBVA_DRIVER_NAME=tva DISPLAY=:0 TVA_VA_SLO
 | `tva_va_smoke testdata/vp9_720p.ivf 1280 720 vp9` | PASS 90/90 |
 | `tva_va_enc_smoke 10 1280 720` | PASS 10/10 帧、21983 B、Annex-B 起始码 |
 
-注意：2K/4K 必须设 `TVA_VA_SLOT_BYTES=13000000`（默认槽 3.1 MB 装不下 4K 帧）；
+注意：默认下行槽已改为 13,000,000（覆盖到 4K），`TVA_VA_SLOT_BYTES` 不再需要设；
 `DISPLAY` 必须是实际存在 X server 的那个（本机 X0 可用）。
 
 ### 1.2 ffmpeg VA-API 解码路径（本次复跑，以 `TVA_VA_DEBUG=1` 的 `stored frame` 计数判定）
@@ -53,7 +53,7 @@ export LIBVA_DRIVERS_PATH=$PWD/vaapi LIBVA_DRIVER_NAME=tva DISPLAY=:0 TVA_VA_SLO
 |---|---|---|
 | H.264 720p | 仅 `TVA_VA_PS_FILE=testdata/h264_baseline.h264`（无需 `SPS_SYNTH`）；或仅 `TVA_VA_PS_L0=2` | 90 / 90 |
 | H.264 720p 无 env | 无 | **90**（零配置：占位 PPS + 首个 override=0 slice 的 in-band PPS 修正） |
-| HEVC 2K / 4K / 720p | 仅 `TVA_VA_PS_FILE=<对应 .h265>`；无 env 为 0（`reason=ps_unavailable` 立即拒） | 30 / 30 / 90 |
+| HEVC 2K / 4K / 720p | **无 env 即可**（2026-12-31 自动合成 `tva_hevc_auto_extras`；2K/4K/720p 实测 30/30/90，720p 像素 MAD 0.0000）；`TVA_VA_PS_FILE=<.h265>` 仍可覆盖 | 30 / 30 / 90 |
 | AV1 2K / 4K 真实 | 仅 `TVA_VA_PS_FILE=<对应 ivf>`（AV1 无 env 为 0） | 30 / 60 |
 | VP8 / VP9 | 无 | 90 / 90 |
 

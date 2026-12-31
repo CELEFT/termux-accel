@@ -330,4 +330,23 @@ size_t tva_hevc_build_ps(const VAPictureParameterBufferHEVC *pic,
                          VAProfile profile,
                          uint8_t *out, size_t cap);
 
+
+/*
+ * Fill the extra fields tva_hevc_build_ps() needs with the *common-stream*
+ * defaults, for the zero-config path where no parameter-set file exists.
+ *
+ * Everything here is a deliberate, documented choice, not a claim about the
+ * stream: Main/Main10 profile (from |profile|), Main tier, x265-style
+ * compatibility mask and source constraints, ids 0, level 5.1 (covers the
+ * 4K maximum this bridge supports), DPB size from VA's
+ * sps_max_dec_pic_buffering_minus1, reorder 2 unless VA's
+ * NoPicReorderingFlag says 0, latency 0, VUI omitted.
+ *
+ * Callers still pass the result through tva_hevc_build_ps(), whose checks
+ * reject streams that need syntax VA-API cannot reconstruct (tiles, scaling
+ * lists, PCM, RPS tables, long-term refs, non-4:2:0, ...).
+ */
+void tva_hevc_auto_extras(const VAPictureParameterBufferHEVC *pic,
+                          VAProfile profile, tva_hevc_ps_extras *out);
+
 #endif /* TVA_HEVC_PS_H */

@@ -3772,16 +3772,38 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
             c->ps_sent = 1;
             DBG("HEVC parameter sets from %s (%zu bytes) after DECCFG", psf, n);
         } else {
-            DBG("HEVC_PS_REBUILD_REFUSED: reason=ps_unavailable "
-                "hint=set TVA_VA_PS_FILE to the HEVC stream being decoded "
-                "(VA-API lacks PTL/VPS-id/VUI extras)");
-            struct tva_va_surface *s = surf_get(d, c->target);
-            if (s) s->status = VASurfaceSkipped;
-            c->failed = 1;
-            { struct tva_va_surface *s = surf_get(d, c->target);
-              if (s) s->status = VASurfaceSkipped; }
-            c->have_target = 0;
-            return VA_STATUS_ERROR_OPERATION_FAILED;
+            /* Zero-config: synthesise VPS/SPS/PPS from what VA-API gives us
+             * plus the documented common-stream defaults
+             * (tva_hevc_auto_extras).  Streams that need syntax VA-API does
+             * not expose (tiles, scaling lists, PCM, RPS tables, long-term
+             * refs, non-4:2:0) are still refused by the builder. */
+            tva_hevc_ps_extras ax;
+            tva_hevc_auto_extras(&c->hevc_pic, c->profile, &ax);
+            uint8_t ps[512];
+            size_t n = tva_hevc_build_ps(&c->hevc_pic, &ax, c->profile,
+                                         ps, sizeof ps);
+            if (n == 0) {
+                DBG("HEVC_PS_REBUILD_REFUSED: reason=ps_unavailable "
+                    "hint=set TVA_VA_PS_FILE to the HEVC stream being decoded "
+                    "(auto-synthesis rejected: stream needs syntax VA-API "
+                    "does not expose)");
+                struct tva_va_surface *s = surf_get(d, c->target);
+                if (s) s->status = VASurfaceSkipped;
+                c->failed = 1;
+                c->have_target = 0;
+                return VA_STATUS_ERROR_OPERATION_FAILED;
+            }
+            if (submit_unit(d, ps, n, c->target, 0) < 0) {
+                struct tva_va_surface *s = surf_get(d, c->target);
+                if (s) s->status = VASurfaceSkipped;
+                c->failed = 1;
+                c->have_target = 0;
+                return VA_STATUS_ERROR_OPERATION_FAILED;
+            }
+            c->ps_sent = 1;
+            DBG("HEVC parameter sets auto-synthesised from VA-API parameters "
+                "(%zu bytes; defaults: Main/Main10 tier0 compat, ids 0, level "
+                "5.1, reorder %u, VUI omitted)", n, (unsigned)ax.sps_max_num_reorder_pics);
         }
     }
 

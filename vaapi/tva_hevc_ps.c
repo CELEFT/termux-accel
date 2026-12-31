@@ -789,3 +789,38 @@ size_t tva_hevc_build_ps(const VAPictureParameterBufferHEVC *pic,
     memcpy(out, final, total);  /* only now is the output touched */
     return total;
 }
+
+void tva_hevc_auto_extras(const VAPictureParameterBufferHEVC *pic,
+                          VAProfile profile, tva_hevc_ps_extras *x)
+{
+    if (!x) return;
+    memset(x, 0, sizeof(*x));
+    tva_hevc_ptl *p = &x->ptl;
+    p->general_profile_space = 0;
+    p->general_tier_flag = 0;
+    /* x265 writes 0x6 for Main (profiles 1 and 2) and 0x4 for Main 10. */
+    if (profile == VAProfileHEVCMain)
+        p->general_profile_compatibility_flags = 0x00000006u;
+    else if (profile == VAProfileHEVCMain10)
+        p->general_profile_compatibility_flags = 0x00000004u;
+    else
+        p->general_profile_compatibility_flags = 0x00000002u;
+    p->general_progressive_source_flag = 1;
+    p->general_interlaced_source_flag = 0;
+    p->general_non_packed_constraint_flag = 0;
+    p->general_frame_only_constraint_flag = 1;
+    p->general_level_idc = 153;    /* 5.1 -> the 4K maximum */
+    x->vps_video_parameter_set_id = 0;
+    x->sps_seq_parameter_set_id = 0;
+    x->pps_pic_parameter_set_id = 0;
+    unsigned dpb = pic ? pic->sps_max_dec_pic_buffering_minus1 : 0;
+    if (dpb > 15) dpb = 15;
+    x->vps_max_dec_pic_buffering_minus1 = (uint8_t)dpb;
+    unsigned reorder = (pic && pic->pic_fields.bits.NoPicReorderingFlag) ? 0 : 2;
+    if (reorder > dpb) reorder = dpb;
+    x->vps_max_num_reorder_pics = (uint8_t)reorder;
+    x->vps_max_latency_increase_plus1 = 0;
+    x->sps_max_num_reorder_pics = (uint8_t)reorder;
+    x->sps_max_latency_increase_plus1 = 0;
+    x->vui.parameters_present_flag = 0;
+}

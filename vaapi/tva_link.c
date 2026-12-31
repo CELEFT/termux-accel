@@ -25,10 +25,13 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-/* Default payload geometry.  1080p NV12 is the size the existing daemon and
- * harness were measured with; a 4K stream needs TVA_VA_SLOT_BYTES because the
- * daemon sizes the pool from what we ask for here and cannot grow it later. */
-#define TVA_VA_DEFAULT_DOWN (1920ull * 1088ull * 3ull / 2ull)
+/* Default payload geometry.  The pool is sized from what we ask for here and
+ * the daemon cannot grow it later, so the default has to fit the largest
+ * picture this bridge supports (4K NV12 = 12.4 MB, aligned up to 13 MB).
+ * A 720p stream simply does not touch the tail of each slot; the ring is a
+ * memfd mapping, so untouched pages cost nothing.  TVA_VA_SLOT_BYTES still
+ * overrides this for experiments. */
+#define TVA_VA_DEFAULT_DOWN (13000000ull)
 #define TVA_VA_DEFAULT_UP   (2ull * 1024ull * 1024ull)
 
 /* Encode needs the opposite shape.  The uplink carries WHOLE RAW FRAMES

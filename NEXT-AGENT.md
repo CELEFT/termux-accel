@@ -124,9 +124,10 @@ daemon 才生效，驱动 `.so` 不用。
     （VA-API 不提供 `refresh_frame_flags` / `RefOrderHint`）。
   - slice header parser 已实现并接入驱动（`pps_id`、`override=1` 精确 L0/L1）；但 `override=0`
     时 PPS 默认 L0 不在 slice 里、ffmpeg 又常报 0，**无法**从 VA-API 恢复，须保持 fail-closed。
-  - H.264 参数集恢复默认开启（不再需要 `TVA_VA_SPS_SYNTH`；`=0` 关闭；in-band SPS/PPS 直通），
-    无 env 典型流仍需 `TVA_VA_PS_FILE` 或显式 `TVA_VA_PS_L0`；HEVC/AV1 的 ffmpeg 路径仍需
-    `TVA_VA_PS_FILE`（VA-API 不含 HEVC extras 与 AV1 序列/refresh 字段，硬约束禁止猜值）。
+  - H.264 零配置：不再需要 `TVA_VA_SPS_SYNTH` / `TVA_VA_PS_FILE` / `TVA_VA_PS_L0`（2026-12-31 起；
+    首个 override=0 的 P/B slice 处 in-band 修正 PPS 默认值）。HEVC 同样零配置（自动合成，
+    常见流可用；tiles/scaling-list/RPS 表/long-term 流仍回 `TVA_VA_PS_FILE`）。AV1 仍需
+    `TVA_VA_PS_FILE=<IVF>`（VA-API 缺 refresh_frame_flags / order hint，不能可靠合成帧头）。
 
 ### P2 —— 其他后端与性能（先测再优化）
 
