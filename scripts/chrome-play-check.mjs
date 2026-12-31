@@ -89,11 +89,18 @@ const call = (method, params) => new Promise(res => {
   ws.send(JSON.stringify({ id: i, method, params })); });
 
 const samples = [];
+const video_errors = [];
+let dims_ok = false;
 const t0 = Date.now();
 while ((Date.now() - t0) / 1000 < seconds) {
   const r = await call('Runtime.evaluate', { expression:
     'document.getElementById("s").textContent', returnByValue: true });
-  try { samples.push(JSON.parse(r?.result?.result?.value || '{}')); } catch {}
+  try {
+    const st = JSON.parse(r?.result?.result?.value || '{}');
+    if (st.err) video_errors.push(st.err);
+    if (st.w && st.h) dims_ok = true;
+    samples.push(st);
+  } catch {}
   await sleep(2000);
 }
 const shot = await call('Page.captureScreenshot', { format: 'png' });
@@ -114,6 +121,8 @@ const summary = {
   exports: count(/ExportSurfaceHandle /g),
   renderPictures: count(/RenderPicture /g),
   decoderStatusErrors: count(/DecoderStatus::/g),
+  videoErrors: video_errors.length,
+  dimsOk: dims_ok,
   rebuildRefused: count(/REBUILD_REFUSED/g),
   fdOwnershipCrash: logText.includes('FD ownership violation'),
   gpuProcessExit: count(/GPU process exited/g),
@@ -124,7 +133,10 @@ const summary = {
 summary.verdict =
   summary.fdOwnershipCrash || summary.gpuProcessExit ? 'CRASH' :
   summary.storedFrames === 0 ? 'SOFTWARE_OR_NO_DECODE' :
-  summary.stateChanges > 0 && summary.storedFrames > 10 ? 'PASS' : 'SUSPECT';
+  summary.exports === 0 ? 'NO_DMABUF_EXPORT' :
+  summary.videoErrors.length > 0 || !summary.dimsOk ? 'MEDIA_ERROR' :
+  summary.stateChanges > 0 && summary.storedFrames > 10
+      ? 'PASS' : 'SUSPECT';
 console.log(JSON.stringify(summary, null, 1));
 console.log(`artifacts: ${logPath} ${out}.png`);
 process.exit(summary.verdict === 'PASS' ? 0 : 1);

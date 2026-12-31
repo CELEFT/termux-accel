@@ -29,6 +29,13 @@
  *   LD_LIBRARY_PATH=/apex/com.android.i18n/lib64 \
  *     ./image-reader-probe <h264> [frames=320] [ref-luma-file]
  *
+ * Acceptance (P0-C1, hardened per the P0-B2 review): linear output is a
+ * hard requirement (UBWC format 0x7F000789 fails immediately), the luma
+ * reference file is REQUIRED (pass --no-ref only for a smoke run, which
+ * caps the verdict), acquire fences from acquireNextImageAsync are polled
+ * and recorded, the whole run has a global deadline and a no-progress
+ * timeout, and an oversized NAL fails instead of being truncated.
+ *
  * Exit: 0 PASS; 1 any check failed; 2 setup failure.
  */
 #define _GNU_SOURCE
@@ -46,12 +53,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #define W 1280
 #define H 720
+/* Qualcomm UBWC output: AImage_getPlaneData returns compressed bytes, not
+ * pixels.  Acquiring this format is an immediate FAIL (P0-B2 review). */
+#define QC_UBWC_FMT 0x7F000789u
+#define GLOBAL_DEADLINE_S 120
+#define NO_PROGRESS_S 20
 
 static int n_fail;
 
@@ -109,6 +122,13 @@ int main(int argc, char **argv)
     const char *path = argv[1];
     long target = argc > 2 ? atol(argv[2]) : 320;
     const char *ref_path = argc > 3 ? argv[3] : NULL;
+    int no_ref = (ref_path && !strcmp(ref_path, "--no-ref"));
+    if (no_ref) ref_path = NULL;
+    if (!ref_path) {
+        fprintf(stderr, "acceptance mode requires a luma reference "
+                "(pass --no-ref only for a smoke run)\n");
+        return 2;
+    }
 
     size_t n = 0;
     uint8_t *bit = slurp(path, &n);
@@ -198,6 +218,7 @@ int main(int argc, char **argv)
     int dma_checks = 0, dma_ok = 0;
     int luma_checked = 0, luma_ok = 0;
     int min_fds = base_fds, max_fds = base_fds;
+    int acq_polls = 0, acq_poll_ok = 0;
     uint8_t *ref = NULL;
     size_t ref_len = 0, n_refs = 0;
     if (ref_path) {
@@ -207,7 +228,22 @@ int main(int argc, char **argv)
         printf("ref: %s (%zu frames)\n", ref_path, n_refs);
     }
 
+    time_t t_start = time(NULL);
+    time_t t_last_frame = t_start;
     while (frames < target) {
+        if (time(NULL) - t_start > GLOBAL_DEADLINE_S) {
+            fprintf(stderr, "global deadline (%ds) exceeded\n",
+                    GLOBAL_DEADLINE_S);
+            n_fail++;
+            break;
+        }
+        if (frames > 0 &&
+            time(NULL) - t_last_frame > NO_PROGRESS_S) {
+            fprintf(stderr, "no new frame for %ds: codec stalled\n",
+                    NO_PROGRESS_S);
+            n_fail++;
+            break;
+        }
         /* Feed.  The CSD goes out as its OWN buffer with BUFFER_FLAG_CODEC_
          * CONFIG - merging it into the first slice would make MediaCodec
          * swallow the IDR as configuration data and every following P frame
@@ -235,7 +271,13 @@ int main(int argc, char **argv)
                 if (sc != in_pos) { fprintf(stderr, "cursor desync\n"); break; }
                 size_t nxt = next_start(bit, n, in_pos + 4);
                 size_t len = nxt - in_pos;
-                if (len > cap) len = cap;
+                if (len > cap) {
+                    fprintf(stderr, "NAL at %zu is %zu B > input buffer "
+                            "%zu B: refusing to truncate\n",
+                            in_pos, len, cap);
+                    n_fail++;
+                    break;
+                }
                 memcpy(ib, bit + in_pos, len);
                 AMediaCodec_queueInputBuffer(codec, (size_t)idx, 0, len,
                                              pts += 33000, 0);
@@ -270,11 +312,30 @@ int main(int argc, char **argv)
         /* acquire whatever the reader has (non-blocking-ish deadline) */
         for (;;) {
             AImage *img = NULL;
-            ms = AImageReader_acquireNextImage(reader, &img);
+            int acq_fence = -1;
+            ms = AImageReader_acquireNextImageAsync(reader, &img,
+                                                    &acq_fence);
             if (ms != AMEDIA_OK) break;
+            /* P0-B2: the acquire fence signals when the content is ready.
+             * Consumer contract: poll it, then close it.  Record the wait. */
+            if (acq_fence >= 0) {
+                struct pollfd p = { acq_fence, POLLOUT, 0 };
+                int pr = poll(&p, 1, 2000);
+                int ms_lat = -1;
+                /* no clock here beyond coarse time(); presence of a fence
+                 * that polls ready is the evidence we need */
+                if (pr > 0) ms_lat = 0;
+                acq_polls++; acq_poll_ok += (pr > 0);
+                if (acq_polls <= 3)
+                    printf("acquire fence %d: poll=%d%s\n", acq_fence, pr,
+                           pr > 0 ? " (signaled)" : " TIMEOUT");
+                close(acq_fence);
+                (void)ms_lat;
+            }
             AHardwareBuffer *b = NULL;
             if (AImage_getHardwareBuffer(img, &b) == AMEDIA_OK && b) {
                 frames++;
+                t_last_frame = time(NULL);
                 if (n_ptrs < 64) {
                     int seen = 0;
                     for (int i = 0; i < n_ptrs; i++)
@@ -288,6 +349,12 @@ int main(int argc, char **argv)
                     printf("AHB[0]: %ux%u format=%u stride=%u usage=0x%llx\n",
                            dd.width, dd.height, dd.format, dd.stride,
                            (unsigned long long)dd.usage);
+                    if (dd.format == QC_UBWC_FMT) {
+                        fprintf(stderr, "HARD FAIL: codec output is UBWC "
+                                "(0x7F000789); linear output is a hard "
+                                "acceptance condition\n");
+                        n_fail++;
+                    }
                 }
                 if (frames == 1 || frames % 64 == 0) {
                     /* dma-buf fd via SCM_RIGHTS self-pair */
@@ -391,6 +458,10 @@ int main(int argc, char **argv)
     printf("images acquired : %ld (target %ld)\n", frames, target);
     printf("distinct AHB    : %d\n", n_ptrs);
     printf("dma-buf fd check: %d/%d ok\n", dma_ok, dma_checks);
+    printf("acquire fences   : %d/%d polled ready (%s)\n", acq_poll_ok,
+           acq_polls,
+           acq_polls == 0 ? "device returns none: acquire is internally "
+                          "synced" : "fences provided");
     printf("luma vs software: %s\n",
            !ref_path ? "no reference given"
            : !luma_checked ? "not performed"
@@ -403,8 +474,11 @@ int main(int argc, char **argv)
     CHECK(n_ptrs >= 3, "codec cycled multiple distinct hardware buffers");
     CHECK(dma_checks > 0 && dma_ok == dma_checks,
           "sampled exports are real dma-buf fds");
-    CHECK(!ref_path || (luma_checked >= 5 && luma_ok == luma_checked),
+    CHECK(ref_path != NULL, "luma reference file was provided");
+    CHECK(luma_checked >= 5 && luma_ok == luma_checked,
           "sampled frames match software decode byte-exactly");
+    CHECK(acq_poll_ok == acq_polls,
+          "acquire fences polled ready (absent = internally synced)");
     CHECK(end_fds <= base_fds, "no fd left after teardown (leak = growth)");
 
     free(bit);
