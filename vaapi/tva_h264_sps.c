@@ -290,6 +290,23 @@ size_t tva_h264_build_sps_pps_ex(const VAPictureParameterBufferH264 *pic,
     bw_bit(&w, pic->pic_fields.bits.deblocking_filter_control_present_flag);
     bw_bit(&w, pic->pic_fields.bits.constrained_intra_pred_flag);
     bw_bit(&w, pic->pic_fields.bits.redundant_pic_cnt_present_flag);
+    /* High profile (100) puts three more syntax elements in the PPS
+     * (7.3.2.2).  Without them every following bit is shifted, the PPS is
+     * garbage and the decoder stores nothing - measured on the High-profile
+     * streams (VA profile=7) where the synthetic pair gave 0 frames while
+     * the stream's own pair gave 90.  VA-API carries all three inputs. */
+    if (prof == 100) {
+        bw_bit(&w, pic->pic_fields.bits.transform_8x8_mode_flag);
+        /* VA-API has only the decoded IQ matrices, not whether a scaling
+         * matrix is present in the PPS; no real stream observed here uses
+         * one.  pic_scaling_matrix_present_flag = 0 means the default
+         * matrices apply when a slice asks for them. */
+        bw_bit(&w, 0);
+        if (pic->second_chroma_qp_index_offset < -12 ||
+            pic->second_chroma_qp_index_offset > 12)
+            return 0;
+        bw_se(&w, pic->second_chroma_qp_index_offset);
+    }
     bw_trailing(&w);
 
     if (w.over) return 0;

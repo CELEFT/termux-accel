@@ -53,6 +53,7 @@ export LIBVA_DRIVERS_PATH=$PWD/vaapi LIBVA_DRIVER_NAME=tva DISPLAY=:0 TVA_VA_SLO
 |---|---|---|
 | H.264 720p | 仅 `TVA_VA_PS_FILE=testdata/h264_baseline.h264`（无需 `SPS_SYNTH`）；或仅 `TVA_VA_PS_L0=2` | 90 / 90 |
 | H.264 720p 无 env | 无 | **90**（零配置：占位 PPS + 首个 override=0 slice 的 in-band PPS 修正） |
+| H.264 High/B 帧、portrait、odd 无 env | 无 | 90 / 90 / 90（High profile 的 PPS 需写 `transform_8x8_mode_flag`/`pic_scaling_matrix_present_flag`/`second_chroma_qp_index_offset`，此前漏写导致 0 帧；已修） |
 | HEVC 2K / 4K / 720p | **无 env 即可**（2026-12-31 自动合成 `tva_hevc_auto_extras`；2K/4K/720p 实测 30/30/90，720p 像素 MAD 0.0000）；`TVA_VA_PS_FILE=<.h265>` 仍可覆盖 | 30 / 30 / 90 |
 | AV1 2K / 4K 真实 | 仅 `TVA_VA_PS_FILE=<对应 ivf>`（AV1 无 env 为 0） | 30 / 60 |
 | VP8 / VP9 | 无 | 90 / 90 |
