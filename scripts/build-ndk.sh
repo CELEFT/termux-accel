@@ -131,8 +131,13 @@ echo "checking the binaries really are Android, not host builds"
 # Debian proot this was developed against) often do not have it installed, and
 # a build script that dies on a missing optional tool is its own bug.
 # The interpreter path and libc marker are literal strings, so grep is enough.
+# P0-C1 prototype: MediaCodec -> ImageReader -> AHardwareBuffer -> dma-buf.
+# Standalone probe, wires into nothing (see tools/image_reader_probe.c).
+$CC -O2 -Wall -Wextra -o "$OUT/image-reader-probe" \
+    "$REPO/tools/image_reader_probe.c" -lmediandk -landroid
+
 fail=0
-for b in acceld accel-probe accel-client; do
+for b in acceld accel-probe accel-client image-reader-probe; do
     f="$OUT/$b"
     if [ ! -x "$f" ]; then
         echo "  MISSING $b" >&2

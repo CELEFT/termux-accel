@@ -144,7 +144,7 @@ LockSurface 一致、fstat size 正确、FD_CLOEXEC 置位、fd target `/dmabuf:
 | **Chrome 播放（GL 合成）** | **CONDITIONAL** | 真机 Chrome 158 | `... --gl` | 0 stored frame，回落软解；画面正确 | 需 VPP 支持 AR24/BGR4 输出后复测（未做） |
 | `vaAcquireBufferHandle` | NOT_IMPLEMENTED | — | `check-coverage`（1 UNSUPP） | — | 按路线图 P1 |
 | fence / sync_file | NOT_IMPLEMENTED | — | — | `fence` 恒 0 | P0-B 设计后实现；`ACCEL_CAP_FENCE` 不置位 |
-| MediaCodec Surface/ImageReader 真零拷贝 | NOT_IMPLEMENTED | — | — | — | P0-C；先做原生独立原型 |
+| **MediaCodec ImageReader 原型（P0-C1）** | **PASS** | 原生侧 Bionic（run_native） | `build-ndk.sh` 后 `LD_LIBRARY_PATH=/apex/com.android.i18n/lib64 ./build-ndk/image-reader-probe <h264> 320 <ref>` | 320 帧、22 个独立 AHB（编解码器输出轮转，非 CPU 拷贝）、dma-buf fd 6/6 真实（`/dmabuf:qcom,system`）、Y 平面与软解**逐字节一致**（stride 1280 线性）、teardown 后 fd 无泄漏（23≤49） | **发现**：QC 解码器默认输出 UBWC（AHB 格式 0x7F000789），`AImage_getPlaneData` 是压缩字节；加 `vendor.qti-vdec-ubwc=0` + `KEY_COLOR_FORMAT=19` + `AImageReader_newWithUsage(CPU_READ_OFTEN\|GPU_SAMPLED_IMAGE)` 后输出变**线性**（0x7F000784）——这是真零拷贝可行的前提 |
 | 长时间稳定性（>10 min） | PASS（Vulkan 播放 10 min） | 真机 | soak 脚本 | GPU fd 174→173、daemon fd 稳定 | 30 min+ 长测未跑（P2） |
 
 ---

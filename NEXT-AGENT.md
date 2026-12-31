@@ -111,10 +111,20 @@ daemon 才生效，驱动 `.so` 不用。
 - 目前 `fence=0`，只保证 `vaSyncSurface` 返回后 CPU 已将像素写入 dma-buf 后备。
 - 真零拷贝或 GPU 直接消费前必须补 sync_file/显式同步，避免读到半帧。
 
-**P0.3 真零拷贝（独立大改）**
-- MediaCodec 输出仍是 ByteBuffer → daemon 写 memfd 环 → 驱动拷入 dma-buf 后备。
-- 改接 Surface/ImageReader 并让 AHB fd 直接作为 UMM/UBO 承载，是 `src/backend_mediacodec.c`
-  的大改；先测 4K60 瓶颈再决定排期。
+**P0.3 真零拷贝（C1 原型已完成，C2/C3 待做）**
+- **C1 已完成（2026-12-31）**：`tools/image_reader_probe.c`（`build-ndk.sh` 产出
+  `build-ndk/image-reader-probe`）在原生侧验证 MediaCodec → ImageReader →
+  AHardwareBuffer → dma-buf fd 全链路：320 帧、22 个独立输出 AHB、Y 平面与软解逐字节
+  一致（stride 1280 线性）、teardown 后无 fd 泄漏。**关键发现**：QC 默认输出 UBWC
+  （AHB 格式 0x7F000789，`AImage_getPlaneData` 为压缩字节）；需要
+  `vendor.qti-vdec-ubwc=0` + `KEY_COLOR_FORMAT=19` +
+  `AImageReader_newWithUsage(CPU_READ_OFTEN|GPU_SAMPLED_IMAGE)` 才能得到线性输出
+  （0x7F000784）。真零拷贝桥接必须沿用这三个开关，否则下游（VA surface/Chrome 线性导入）
+  无法消费 UBWC。
+- **C2（下一步）**：把 ImageReader 输出的 AHB/dma-buf fd 接入 UMM/UBO registry
+  （所有权/generation/回收，见 `doc/FRAME-SYNC-DESIGN.md`），fence 走
+  `AImage_deleteAsync(releaseFenceFd)`。
+- ByteBuffer→memfd 环路径继续保留为默认回退。
 
 **P0.4 `vaAcquireBufferHandle` / `vaReleaseBufferHandle`**
 - VABuffer 的 dma-buf 句柄未实现，继续返回 `UNSUPPORTED_MEMORY_TYPE` / `INVALID_BUFFER`；
