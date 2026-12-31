@@ -29,7 +29,7 @@ ffmpeg / mpv / 任意 VA-API 应用
 | 守护进程 / IPC / 版本协商 / 生命周期脚本 / harness | ✅ 已验证 |
 | Chrome 加载 tva 驱动并选中 `VaapiVideoDecoder` | ✅ 已打通（`scripts/chrome-tva.sh`） |
 | `vaExportSurfaceHandle(DRM_PRIME_2)` / dma-buf 导出 | ✅ **Phase 2 MVP 已实现并实测**（`check-export` 28 PASS；原生 daemon AHB 分配 + fd 下发，导出 fd 独立 mmap 读回正确画面） |
-| Chrome 真正硬解播放（端到端） | ⚠️ 导出已就绪，**尚未用真实 Chrome 复测** |
+| Chrome 真正硬解播放（端到端） | ✅ 已实测（Vulkan 合成路径导入 dma-buf，720p/1080p/10 min soak PASS；GL 路径回落软解） |
 | fence / 真零拷贝渲染管线（videopipe） | ❌ fence 仍为 0；MediaCodec 仍 ByteBuffer 输出经 memfd 环拷入 dma-buf 后备（`doc/VIDEOPIPE-DESIGN.md`） |
 | 微内核实验性脚手架（UMM/UBO 注册表 + 断连回收 + 单测） | 🧪 已加入（`doc/MICROKERNEL-EXPERIMENT.md`） |
 

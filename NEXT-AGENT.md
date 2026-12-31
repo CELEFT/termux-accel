@@ -26,7 +26,6 @@ ARM64 PRoot + Termux 原生侧 daemon。
 | `vaExportSurfaceHandle` / dma-buf 导出 | ✅ **Phase 2 MVP 已实现并实测**：真实 dma-buf fd、SEPARATE/COMPOSED、`check-export` 28 PASS/0 FAIL；无 daemon 或 `TVA_VA_DMABUF=0` 时仍返回 `UNSUPPORTED_MEMORY_TYPE` |
 | `vaAcquireBufferHandle` | ❌ 未实现（返回 `UNSUPPORTED_MEMORY_TYPE`） |
 | fence | ❌ 恒 0 占位（当前 CPU 同步完成；真零拷贝前必须补） |
-| Chrome 端到端播放 | ❌ 导出已就绪，但尚未用真实 `scripts/chrome-tva.sh` 复测播放 |
 
 **第一条命令（别改代码，先重跑基线）：**
 

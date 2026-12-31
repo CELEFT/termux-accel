@@ -58,8 +58,9 @@ FREE
 | API | 头文件 | API level | 语义 | 对本项目的意义 |
 |---|---|---|---|---|
 | `AHardwareBuffer_lock(buffer, usage, int32_t fence, …)` | `android/hardware_buffer.h` | 26+ | 输入 acquire fence fd（-1 = 无） | 驱动/daemon 用 CPU 读取硬件帧前等 producer fence |
-| `AHardwareBuffer_unlock(buffer, int32_t *fence)` | 同上 | 26+ | **输出 release fence fd** | daemon CPU 写完后取 release fence 交给消费者 |
+| `AHardwareBuffer_unlock(buffer, int32_t *fence)` | 同上 | 26+ | **输出 release fence fd**（仅覆盖 lock/unlock 这段 CPU 访问的完成） | **不能当作 MediaCodec 输出帧的 producer fence**——那是另一条链路 |
 | `AImage_getHardwareBuffer(image, &buffer)` | `media/NdkImage.h` | 26+ | 从 AImage 拿 AHB | P0-C1 的关键入口 |
+| `AImageReader_acquireNextImageAsync(reader, &image, &acquireFenceFd)` | `media/NdkImageReader.h` | 26+ | **输出 acquire fence fd**：signal 时 image 内容可安全消费 | **MediaCodec producer fence 的正规来源**（比 unlock 推导直接）；acquireLatestImageAsync 同理 |
 | `AImage_deleteAsync(image, int releaseFenceFd)` | `media/NdkImage.h` | 26+ | 归还 image 并挂 consumer release fence | 消费端 release fence 的正式落点 |
 | `AImageReader_acquireNextImage/LatestImage` | `media/NdkImageReader.h` | 24+ | **无 fence 出参**；CPU 读路径（`AImage_getPlaneData`）由框架内部同步 | 不能假设能拿到 producer fence fd |
 | `sync_merge(name, fd1, fd2)` | `android/sync.h` | 26+ | 合并两个 sync file | 多消费者 fence 归并 |
@@ -68,6 +69,14 @@ FREE
 | `linux/sync_file.h` | 内核 uapi | — | sync file info ioctl | 调试用；等待统一用 `poll()` |
 
 设备为 Android 14（API 34），上表 API 26+ 全部可用。
+
+**架构决定（P0-B2 起）**：producer **acquire fence**（内容何时可读，来自
+`acquireNextImageAsync` 的出参）与 consumer **release fence**（何时可复用，
+消费方 GPU 队列产出、经 `AImage_deleteAsync` 递交）是**两个独立的同步对象**，
+registry 分别承载：acquire fence 按消费者 dup 分发（`accel_umm_acquire_fence`，
+registry 保留原件），release fence 逐个暂存（`accel_umm_release_fence`）并在
+全部就绪前把对象留在 `RELEASE_PENDING`（`accel_umm_recycle` 是唯一回 FREE 的
+路径）。单 `fence_fd` 字段的方案不足以覆盖多消费者/异步释放。
 
 **结论**：
 - 阶段 1（ByteBuffer）：`fence=0` 的语义就是契约 —— daemon 在 memcpy 完成后才发布
@@ -92,7 +101,7 @@ FREE
 验收（已由 `tests/accel_umm_test.c` lifecycle 组覆盖）：任何 churn/断连序列后
 fd 数回落基线、`live_objects==0`、无 double-close、无 use-after-free。
 
-## 5. 现有 CPU 路径的不变量（B3，全部已成立）
+## 5. 现有 CPU 路径的不变量（B3）
 
 1. daemon 完成 memfd 写入后才发布 ring slot（`seq = p+1` 发布）。
 2. 驱动完成 dma-buf mmap 写入后才标记 surface ready（`stored frame` 事件驱动）。
@@ -100,8 +109,11 @@ fd 数回落基线、`live_objects==0`、无 double-close、无 use-after-free�
 4. 导出的 fd 是 `F_DUPFD_CLOEXEC` 的独立 dup；驱动不 transfer ownership，
    surface 后续是否再写入由 VA 语义（客户端把它重新作为 target 提交）决定 ——
    Chrome 为每帧分配新 surface、导出后保活到帧释放，实测（P0-A soak）无竞争。
-   **缺口（记录，不在本轮修）**：mmap 写入两侧未包 `DMA_BUF_IOCTL_SYNC`，
-   对本地 memcpy-only 生产者无影响；接硬件 producer（P0-C）时必须补。
+5. **已知边界（不是已验证的一致性）**：mmap 写入两侧未包
+   `DMA_BUF_IOCTL_SYNC`（START/END）。上面 1–3 的不变量只在「同进程 CPU 写、
+   同进程 CPU 读」的现有路径成立；**跨设备 cache 一致性（GPU 直接消费该
+   dma-buf）尚未验证**，接硬件 producer（P0-C3）前必须补 START/END 并真机
+   验证，不能把「同进程 mmap 能读到」等同于跨设备一致。
 
 ## 6. 能力位门槛（B2）
 
