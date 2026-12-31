@@ -21,7 +21,8 @@ ARM64 PRoot + Termux 原生侧 daemon。
 | 参数集合成/解析器与离线单测（`check-vaapi` 8 套） | ✅ 全部 PASS |
 | VA-API 非 MF 入口覆盖（`check-coverage`） | ✅ 有 daemon `70 PASS, 0 FAIL, 0 UNIMPL, 1 UNSUPP`；无 daemon `69 PASS, 0 FAIL, 0 UNIMPL, 2 UNSUPP`（MF 按规范返回 UNIMPLEMENTED） |
 | 最小 VPP（`scale_vaapi` NV12 缩放）与本地 surface/copy/lock/PutSurface | ✅ 已实现并做像素级验证 |
-| Chrome 加载驱动并选中 `VaapiVideoDecoder` | ✅ 已通（`scripts/chrome-tva.sh`） |
+| Chrome 加载驱动并选中 `VaapiVideoDecoder` | ✅ 已通（`scripts/chrome-tva.sh`，默认 Vulkan 合成） |
+| **Chrome 端到端播放（P0-A，2026-12-31）** | ✅ **PASS**：Vulkan 合成路径真实导入线性 NV12 dma-buf 并显示正确画面。720p 463 帧 / 1080p 455 帧 `stored frame`、各 22–23 次 `ExportSurfaceHandle`、10 分钟 soak 无崩溃无 fd 泄漏；诊断工具 `scripts/chrome-play-check.mjs`、`vaapi/tva_export_dump`。GL 合成路径 CONDITIONAL：Chrome 要求 NV12→AR24 ImageProcessor 而 tva VPP 只广告 NV12，回落软解（判定脚本 `--gl` 可复现） |
 | `vaExportSurfaceHandle` / dma-buf 导出 | ✅ **Phase 2 MVP 已实现并实测**：真实 dma-buf fd、SEPARATE/COMPOSED、`check-export` 28 PASS/0 FAIL；无 daemon 或 `TVA_VA_DMABUF=0` 时仍返回 `UNSUPPORTED_MEMORY_TYPE` |
 | `vaAcquireBufferHandle` | ❌ 未实现（返回 `UNSUPPORTED_MEMORY_TYPE`） |
 | fence | ❌ 恒 0 占位（当前 CPU 同步完成；真零拷贝前必须补） |
@@ -87,17 +88,26 @@ daemon 才生效，驱动 `.so` 不用。
 
 **下一步（按顺序）**：
 
-**P0.1 Chrome 实播验证（2026-12-31 已进入 VA-API 解码，未收尾）**
-- 已确认：Vulkan 合成路径（`--use-angle=vulkan --use-vulkan` + feature 集）下
-  `VaapiVideoDecoder::CreateFrame()` 接受线性 NV12 dma-buf；`CreateContext` /
-  `CreateSurfaces2` / `RenderPicture`（265 次）/ `ExportSurfaceHandle`（22 个）
-  全走通，`stored frame` 增长，视频播放。已修两个驱动 bug（I slice 的 L0 检查、
-  `link.fd` 未初始化导致 Terminate 关 fd 0 撞 Chrome FD ownership 检查）。
-- 剩余：Vulkan 合成下 video 层显示纯绿（画布 drawImage 像素正确 → 解码/导出对，
-  问题在合成器采样线性 NV12 dma-buf）；默认 GL 路径不再崩但 ImageProcessor 初始化后
-  回落软解；PPS 默认 L0=0 的流仍 fail-closed。
+**P0.1 Chrome 实播验证 —— ✅ 已完成（2026-12-31，P0-A 验收通过）**
+- Vulkan 合成路径（脚本默认）：`VaapiVideoDecoder::CreateFrame()` 接受线性 NV12
+  dma-buf（modifier=0，SEPARATE R8+GR88 / COMPOSED NV12 两种 layout）。720p
+  463 / 1080p 455 `stored frame`，`ExportSurfaceHandle` 22–23 次，画面正确
+  （testsrc2 色条截图），无 FD ownership 崩溃、无 GPU process 退出、无软解回退。
+- 10 分钟 soak（720p 660s 视频 + 脚本 610s 采样）：PASS，GPU 进程 fd 数稳定
+  （174→173），daemon 侧无持续增长。结果与复现命令见 `HANDOFF.md` 统一状态表。
+- A2 描述符探针：`make -C vaapi export-dump SIZES="1280x720 1300x730 3840x2160"`
+  ——导出描述符与 LockSurface 一致、fstat size 正确、FD_CLOEXEC 置位、
+  fd target `/dmabuf:qcom,system`，4K 的 UV offset 按对齐高度（2176 行）落在
+  8355840。
+- **GL 合成路径单独结论（CONDITIONAL）**：不崩溃，能选中 VaapiVideoDecoder，
+  但 `PickDecoderOutputFormat` 需要 NV12→AR24/BGR4 的 ImageProcessor
+  （GL 路径 renderable_fourccs 只有 AR24/BGR4，`supports_nv12_gl_native_pixmap=false`），
+  tva VPP 只广告 NV12 → factory 返回 null → 解码器销毁 → 软解回退（0 stored frame，
+  画面仍正确）。要在 GL 路径硬解需给 VPP 增加 ARGB 输出（未做，按 roadmap 排期）。
+- 过程中修掉的两个驱动 bug（I slice L0 检查、`link.fd=0`）与绿屏根因
+  （PPS 默认 L0 错误，非 dma-buf 导入）见 git log 19e61f6/7d05ca3/f90e464。
 
-**P0.2 fence / 同步**
+**P0.2（下一轮起点）fence / 同步与生命周期契约**
 - 目前 `fence=0`，只保证 `vaSyncSurface` 返回后 CPU 已将像素写入 dma-buf 后备。
 - 真零拷贝或 GPU 直接消费前必须补 sync_file/显式同步，避免读到半帧。
 

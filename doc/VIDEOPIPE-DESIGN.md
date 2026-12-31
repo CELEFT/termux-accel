@@ -5,7 +5,12 @@
 > socket + `SCM_RIGHTS`，`ACCEL_CAP_DMABUF`）、D3（`vaExportSurfaceHandle(DRM_PRIME_2)`
 > 返回真实 dma-buf fd）已实现并真机验证；D4 完成“导出 fd 独立 mmap 读回正确画面”，
 > 但真实 Chrome 播放与 MediaCodec 输出改接 Surface/ImageReader 的**真零拷贝**尚未做。
-> 实现与实测见 `doc/DMABUF-EXPORT-DESIGN.md`；本文第 2 章以下保留原始设想。
+> 实现与实测见 `doc/DMABUF-EXPORT-DESIGN.md`。
+> **2026-12-31（P0-A 后）补充**：真实 Chrome 已在 Vulkan 合成路径导入并显示本驱动的
+> 线性 NV12 dma-buf（P0-A 验收 PASS，见 `HANDOFF.md` 统一状态表）；第 2 章表格中的
+> 「malloc surface / export 返回 UNIMPLEMENTED」**已过时**，仅作历史设想保留——
+> 现状以 `HANDOFF.md` 与 `doc/DMABUF-EXPORT-DESIGN.md` 为准。第 5 章风险中
+> 「ABI 未定」也已落定（复用会话 socket + `SCM_RIGHTS`，`ACCEL_CAP_DMABUF`）。
 
 ## 1. 目标
 
@@ -13,7 +18,7 @@
 （X11/Wayland/EGL/Vulkan），替代现在「daemon 解码 → memfd 环 → 驱动内存」
 的拷贝路径。所谓「videopipe 渲染管线」就是这条零拷贝链路。
 
-## 2. 现状（这是前提，不是障碍清单）
+## 2. 现状（历史设想 —— 下表已过时，现状见 HANDOFF.md 统一状态表）
 
 | 事实 | 含义 |
 |---|---|

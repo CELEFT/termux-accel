@@ -8,10 +8,12 @@
 
 ## 0. 一句话状态
 
-**解码（5 种编码）与编码（H.264）都已在真机跑通并实测；Phase 2 的 dma-buf / DRM PRIME
-导出 MVP 已完成并实测（`vaExportSurfaceHandle` 返回真实 dma-buf fd，VPP/解码输出可经
-独立 mmap 逐字节读回）。当前待办是真实 Chrome 播放复测、fence/sync_file 与端到端真零拷贝
-（MediaCodec 仍是 ByteBuffer 输出 → memfd 环 → 驱动拷入 dma-buf 后备 surface）。**
+**解码（5 种编码，H.264/HEVC 已零配置）与编码（H.264）都已在真机跑通并实测；Phase 2 的
+dma-buf / DRM PRIME 导出 MVP 已完成并实测；P0-A 已验收：真实 Chrome 158 在 Vulkan 合成
+路径导入本驱动的线性 NV12 dma-buf 并正确显示（720p/1080p/10 分钟 soak 全 PASS）。
+当前待办（按 `doc/` 外部路线图）：P0-B 同步与生命周期契约、P0-C MediaCodec
+Surface/ImageReader 真零拷贝、`vaAcquireBufferHandle`、VPP ARGB 输出（Chrome GL 路径）。
+fence 仍为 0，MediaCodec 仍是 ByteBuffer 输出。**
 
 ---
 
@@ -85,6 +87,23 @@ AV1 输入不要再强制 `-f av1`，按 `使用文档.md` §7.2 的命令直接
 
 ### 1.3 Chrome 路径（2026-12-27/30/31，见 `使用文档.md` §7.3）
 
+**P0-A 验收（2026-12-31，HEAD f90e464 + 诊断工具，Chrome 158.0.8127.36 真机）**：
+`scripts/chrome-play-check.mjs` 采样 + 截图判定：
+
+| 组 | 路径 | stored frame | Export | 结论 |
+|---|---|---|---|---|
+| 720p testsrc2 | Vulkan（默认） | 463 | 23 | PASS（画面正确） |
+| 1080p testsrc2 | Vulkan（默认） | 455 | 22 | PASS（画面正确） |
+| 720p × 610s soak | Vulkan（默认） | **18,276**（73212 RenderPicture） | 23 | PASS：无崩溃，GPU fd 174→173 稳定 |
+| 720p | GL（强制） | 0 | 0 | CONDITIONAL：回落软解，位置 = `PickDecoderOutputFormat` 要 NV12→AR24 ImageProcessor 而 VPP 只广告 NV12 |
+
+A2 描述符探针（`make -C vaapi export-dump`）：1280×720 / 1300×730 / 3840×2160 全部
+导出干净 —— 单 object、modifier=0（线性）、SEPARATE(R8+GR88)/COMPOSED(NV12) 与
+LockSurface 一致、fstat size 正确、FD_CLOEXEC 置位、fd target `/dmabuf:qcom,system`；
+4K UV offset=8355840（stride 3840 × 对齐高度 2176）。
+
+
+
 - `scripts/chrome-tva.sh` + `tools/drm_shim_tva.c` 已能让 Chrome 加载 tva 驱动并
   选中 `VaapiVideoDecoder`（about:gpu 列出 9 个 profile）。
 - `vaQueryConfigAttributes` 已返回 `VAConfigAttribRTFormat`（Chrome 否则丢弃全部 profile）。
@@ -106,6 +125,27 @@ AV1 输入不要再强制 `-f av1`，按 `使用文档.md` §7.2 的命令直接
   - **剩余**：(a) 默认 GL 合成路径（不带 `--use-vulkan`）不再崩，但
     `PickDecoderOutputFormat` 初始化 ImageProcessor 后解码器被销毁（回落软解），原因未查；
     (b) fence 仍为 0，真零拷贝未做；(c) `vaAcquireBufferHandle` 未实现。
+
+### 1.4 统一状态表（2026-12-31，本表为唯一状态来源）
+
+状态仅取：`PASS` / `CONDITIONAL` / `FAIL` / `NOT_IMPLEMENTED` / `NOT_TESTED`。
+
+| 功能 | 状态 | 测试环境 | 测试命令 | 证据 | 限制/回退 |
+|---|---|---|---|---|---|
+| IPC 双环/握手/版本协商 | PASS | 真机 SM8635 | `make test-umm`、`accel-probe --simulate-v1` | HANDOFF §1.1 | ABI 冻结 |
+| MediaCodec 解码 H.264/HEVC/AV1/VP8/VP9 | PASS | 真机 | `make -C vaapi smoke` + smoke 矩阵 | HANDOFF §1.1 | ByteBuffer 路径保留 |
+| H.264 ffmpeg 零配置（无参数集文件/无 env） | PASS | 真机 | `ffmpeg -init_hw_device vaapi=va::0 -hwaccel vaapi ...`（无 env） | stored=90（baseline/high/main/portrait/odd/B 帧）；B 帧 MAD 0.0000 | slice header 解析失败仍 fail-closed |
+| HEVC ffmpeg 零配置 | PASS | 真机 | 同上（无 env） | 2K 30 / 4K 30 / 720p 90；720p MAD 0.0000 | tiles/scaling-list/RPS 表/long-term 流 fail-closed，需 `TVA_VA_PS_FILE` |
+| AV1 ffmpeg | CONDITIONAL | 真机 | `TVA_VA_PS_FILE=<IVF> ffmpeg ...` | 2K 30 / 4K 60 | **必须** `TVA_VA_PS_FILE`（VA 缺 refresh_frame_flags/order hint） |
+| H.264 编码 | PASS | 真机 | `tva_va_enc_smoke 30 1280 720` | 30/30、40118 B | 仅 H.264；宽高 16 对齐 |
+| VPP（NV12 缩放/裁剪/填充） | PASS | 真机 | `scale_vaapi` 用例 | HANDOFF §1.2 | 仅 NV12；ARGB 输出未做 |
+| `vaExportSurfaceHandle` DRM_PRIME_2 | PASS | 真机 | `make -C vaapi check-export`（28 PASS）+ `export-dump` | HANDOFF §1.3 A2 | 无 AHB daemon / `TVA_VA_DMABUF=0` → UNSUPPORTED_MEMORY_TYPE |
+| **Chrome 导入 dma-buf 并播放（Vulkan 合成）** | **PASS** | 真机 Chrome 158 | `node scripts/chrome-play-check.mjs --video v.mp4 --seconds N` | 720p 463 / 1080p 455 / soak 610s 18276 帧、截图正确、无崩溃 | 需 `scripts/chrome-tva.sh`（shim + hardware-video-device-path + feature 集） |
+| **Chrome 播放（GL 合成）** | **CONDITIONAL** | 真机 Chrome 158 | `... --gl` | 0 stored frame，回落软解；画面正确 | 需 VPP 支持 AR24/BGR4 输出后复测（未做） |
+| `vaAcquireBufferHandle` | NOT_IMPLEMENTED | — | `check-coverage`（1 UNSUPP） | — | 按路线图 P1 |
+| fence / sync_file | NOT_IMPLEMENTED | — | — | `fence` 恒 0 | P0-B 设计后实现；`ACCEL_CAP_FENCE` 不置位 |
+| MediaCodec Surface/ImageReader 真零拷贝 | NOT_IMPLEMENTED | — | — | — | P0-C；先做原生独立原型 |
+| 长时间稳定性（>10 min） | PASS（Vulkan 播放 10 min） | 真机 | soak 脚本 | GPU fd 174→173、daemon fd 稳定 | 30 min+ 长测未跑（P2） |
 
 ---
 
