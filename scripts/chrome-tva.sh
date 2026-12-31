@@ -42,17 +42,44 @@ export LD_PRELOAD="$SHIM${LD_PRELOAD:+:$LD_PRELOAD}"
 # though the tva driver is loaded and answers every profile query.
 # Feature names have no "k" prefix (BASE_FEATURE drops it from the C++
 # identifier); the older name "VaapiVideoDecoder" no longer exists in 158.
+# The Vulkan compositing path is the one that both decodes and displays
+# correctly here (the default GL path makes Chrome look for an NV12 -> AR24
+# image processor that the tva VPP does not provide, and it falls back to
+# software).  Add --use-angle=vulkan --use-vulkan unless the caller chose a
+# graphics backend themselves.
+have_vulkan=0
+have_gfx=0
+for a in "$@"; do
+    case "$a" in
+        --use-vulkan)        have_vulkan=1 ;;
+        --use-angle=*|--use-gl=*|--ozone-platform=*) have_gfx=1 ;;
+    esac
+done
+if [ "$have_vulkan" = 0 ] && [ "$have_gfx" = 0 ]; then
+    set -- --use-angle=vulkan --use-vulkan "$@"
+    have_vulkan=1
+fi
+
 EXTRA_FEATURES=VaapiIgnoreDriverChecks,VulkanFromANGLE,DefaultANGLEVulkan
+if [ "$have_vulkan" = 1 ]; then
+    EXTRA_FEATURES="Vulkan,$EXTRA_FEATURES"
+fi
+
+# Merge the required features into any --enable-features the caller passed
+# instead of dropping them: the flag is a single list, and a user who only
+# passed one feature would otherwise silently lose the decoder selection.
+_merged=
 for a in "$@"; do
     case "$a" in
         --enable-features=*)
-            echo "chrome-tva: --enable-features passed; make sure it also contains $EXTRA_FEATURES (and Vulkan if you use --use-vulkan)" >&2
-            extra_given=1
+            a="--enable-features=$EXTRA_FEATURES,${a#--enable-features=}"
             ;;
     esac
+    _merged="$_merged $a"
 done
-if [ "${extra_given:-0}" = 0 ]; then
-    set -- --enable-features="$EXTRA_FEATURES" "$@"
+set -- $_merged
+if [ -z "$_merged" ] || ! printf '%s\n' $_merged | grep -q '^--enable-features='; then
+    set -- "$@" --enable-features="$EXTRA_FEATURES"
 fi
 
 # Chrome is single-instance per profile: if a browser is already running with
