@@ -368,21 +368,48 @@ typedef enum {
     ACCEL_UMM_FREE = 0,
     ACCEL_UMM_PRODUCER_OWNED,
     ACCEL_UMM_READY,
+    /* refs reached zero while consumer release fences are still pending:
+     * the dma-buf fd stays open until accel_umm_recycle() closes them.
+     * Skipped entirely on the CPU path (no fences -> immediate FREE). */
+    ACCEL_UMM_RELEASE_PENDING,
 } accel_umm_state_t;
+
+/* Consumer release fences pending before the buffer may be reused. */
+#define ACCEL_UMM_MAX_RELEASE_FENCES 8
 
 /* Register a new UBO owned by client_id; it starts in PRODUCER_OWNED.
  * `dmabuf_fd` may be -1 for metadata only; otherwise the registry dups it
  * and the caller keeps its own fd. */
 int  accel_umm_register(int32_t client_id, const tva_hw_frame_desc_t *desc,
                         int dmabuf_fd, uint64_t *ubo_id_out);
-/* PRODUCER_OWNED -> READY.  `fence_fd` is the producer completion fence
- * (sync_file) or -1 when the write is CPU-complete; a valid fd is dup'd and
- * held until accel_umm_take_fence() moves it out. */
+/* PRODUCER_OWNED -> READY.  `fence_fd` is the producer ACQUIRE fence - the
+ * sync_file that signals when the frame content is safe to consume (e.g.
+ * AImageReader_acquireNextImageAsync's out fence) - or -1 when the write is
+ * CPU-complete.  The registry dup-holds it and hands a fresh dup to every
+ * consumer via accel_umm_acquire_fence(); it is NOT moved.
+ * Note: AHardwareBuffer_unlock's out fence only covers CPU access done
+ * through lock/unlock and is NOT a MediaCodec producer fence. */
 int  accel_umm_publish(uint64_t ubo_id, int fence_fd);
-/* Move the producer fence out (SCM_RIGHTS forwarding consumes it): *fd_out
- * receives the held fd (or -1 when CPU-complete) and the slot clears.  A
- * second take is -ENOENT. */
+/* Consumer-side dup of the producer ACQUIRE fence (one per consumer; the
+ * registry keeps the original until the object is freed).  *fd_out is -1
+ * when CPU-complete.  The consumer polls it before reading and closes it
+ * after waiting. */
+int  accel_umm_acquire_fence(uint64_t ubo_id, int *fd_out);
+/* Forwarding helper (single-consumer phase): moves the producer fence out
+ * instead of dup'ing.  A second take reports CPU-complete. */
 int  accel_umm_take_fence(uint64_t ubo_id, int *fd_out);
+/* Consumer release fence: dup'd into the pending set.  Call it when the
+ * consumer has queued the buffer for reuse (GPU release fence) - before or
+ * after accel_umm_release(); the buffer is reusable only once every pending
+ * fence has been signaled and accel_umm_recycle() has run.  Valid fences
+ * only (-1 means "no GPU read happened"); cap ACCEL_UMM_MAX_RELEASE_FENCES. */
+int  accel_umm_release_fence(uint64_t ubo_id, int fence_fd);
+/* Number of consumer release fences still pending. */
+int  accel_umm_pending_release(uint64_t ubo_id, int *n_out);
+/* RELEASE_PENDING -> FREE: requires refs == 0; closes every pending release
+ * fence.  The CPU path (no fences) frees itself at the last release and
+ * recycle is not needed. */
+int  accel_umm_recycle(uint64_t ubo_id);
 /* Current lifecycle state. */
 int  accel_umm_state(uint64_t ubo_id, accel_umm_state_t *state_out);
 /* Import: adds one reference for client_id, returns the full descriptor and

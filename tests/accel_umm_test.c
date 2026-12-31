@@ -460,10 +460,106 @@ static void test_state_machine(void)
     accel_umm_reset();
 }
 
+
+/*
+ * test_async_fences - P0-B2: producer ACQUIRE fence is dup'd per consumer
+ * (never moved), consumer RELEASE fences park the object in
+ * RELEASE_PENDING, and recycle() is the only path back to FREE.  Plain
+ * memfds stand in for sync fds: this exercises the fd ownership and state
+ * machinery, not kernel fence signaling (device-tested in the probe).
+ */
+static void test_async_fences(void)
+{
+    printf("async fences (P0-B2)\n");
+    accel_umm_reset();
+    int base = count_fds();
+    int memfd = memfd_create("tva-umm-async", 0);
+    int acq = memfd_create("tva-umm-acq", 0);
+    int rel1 = memfd_create("tva-umm-rel1", 0);
+    int rel2 = memfd_create("tva-umm-rel2", 0);
+    if (memfd < 0 || acq < 0 || rel1 < 0 || rel2 < 0) {
+        CHECK(0, "memfds created");
+        return;
+    }
+
+    tva_hw_frame_desc_t d, out;
+    fill_desc(&d, TVA_MEM_DMABUF);
+    uint64_t id = 0;
+    int a1 = -1, a2 = -1, ifd = -1;
+
+    CHECK(accel_umm_register(1, &d, memfd, &id) == 0, "register");
+    CHECK(accel_umm_publish(id, acq) == 0, "publish with ACQUIRE fence");
+    CHECK(accel_umm_state(id, &(accel_umm_state_t){0}) == 0,
+          "state readable");
+
+    /* two consumers each get their own dup of the ACQUIRE fence */
+    CHECK(accel_umm_acquire_fence(id, &a1) == 0 && a1 >= 0,
+          "consumer 1 acquire fence dup");
+    CHECK(accel_umm_acquire_fence(id, &a2) == 0 && a2 >= 0,
+          "consumer 2 acquire fence dup");
+    CHECK(a1 != a2, "dups are distinct fds");
+    close(a1); close(a2);
+    int a3 = -1;
+    CHECK(accel_umm_acquire_fence(id, &a3) == 0 && a3 >= 0,
+          "registry still holds the original after consumer dups");
+    close(a3);
+
+    int ifd1 = -1, ifd2 = -1;
+    CHECK(accel_umm_import(2, id, &out, &ifd1) == 0, "consumer 1 imports");
+    CHECK(accel_umm_import(3, id, &out, &ifd2) == 0, "consumer 2 imports");
+    close(ifd1); close(ifd2);
+
+    /* consumers submit their GPU release fences, then release */
+    CHECK(accel_umm_release_fence(id, rel1) == 0, "consumer 1 release fence");
+    CHECK(accel_umm_release_fence(id, rel2) == 0, "consumer 2 release fence");
+    CHECK(accel_umm_release(2, id) == 0, "consumer 1 releases");
+    CHECK(accel_umm_state(id, &(accel_umm_state_t){0}) == 0,
+          "object alive (consumer 2 + pending fences)");
+
+    int n = -1;
+    CHECK(accel_umm_pending_release(id, &n) == 0 && n == 2,
+          "two release fences pending");
+    CHECK(accel_umm_release(3, id) == 0, "consumer 2 releases");
+    CHECK(accel_umm_release(1, id) == 0, "owner releases (last ref)");
+    CHECK(accel_umm_state(id, &(accel_umm_state_t){0}) == 0,
+          "state readable after last release");
+    accel_umm_state_t st = ACCEL_UMM_FREE;
+    accel_umm_state(id, &st);
+    CHECK(st == ACCEL_UMM_RELEASE_PENDING,
+          "RELEASE_PENDING with fences pending");
+    CHECK(accel_umm_find(id, &out) == 0,
+          "dma-buf fd still open in RELEASE_PENDING");
+
+    CHECK(accel_umm_recycle(id) == 0, "recycle closes pending fences");
+    CHECK(accel_umm_find(id, &out) == -ENOENT, "freed only after recycle");
+    CHECK(accel_umm_recycle(id) == -ENOENT, "double recycle rejected");
+    CHECK(count_fds() == base + 4,
+          "no fd leak (4 test memfds remain)");
+
+    /* recycle guards */
+    uint64_t id2 = 0;
+    CHECK(accel_umm_register(1, &d, memfd, &id2) == 0, "register guard obj");
+    CHECK(accel_umm_publish(id2, -1) == 0, "publish guard (CPU-complete)");
+    CHECK(accel_umm_import(2, id2, &out, &ifd) == 0, "import guard");
+    close(ifd);
+    CHECK(accel_umm_recycle(id2) == -EINVAL,
+          "recycle with refs>0 rejected");
+    CHECK(accel_umm_release(2, id2) == 0, "consumer releases (no fences)");
+    CHECK(accel_umm_release(1, id2) == 0,
+          "last release with no fences -> immediate FREE (CPU path)");
+    CHECK(accel_umm_recycle(id2) == -ENOENT,
+          "CPU path needs no recycle");
+
+    close(memfd); close(acq); close(rel1); close(rel2);
+    accel_umm_reset();
+    CHECK(count_fds() == base, "all fds back to baseline");
+}
+
 int main(void)
 {
     test_metadata_only();
     test_state_machine();
+    test_async_fences();
     test_lifecycle_contract();
     test_dmabuf_fd_lifecycle();
     test_client_disconnect_cleanup();

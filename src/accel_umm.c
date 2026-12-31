@@ -31,7 +31,11 @@ struct umm_obj {
     int fd;                 /* owned dup, -1 for metadata-only */
     uint32_t refs;
     accel_umm_state_t state;    /* P0-B frame lifecycle */
-    int fence_fd;               /* producer completion fence, -1 = none */
+    int fence_fd;               /* producer ACQUIRE fence, -1 = none */
+    /* Consumer release fences pending before reuse (P0-B §2).  fds are
+     * dup'd; closed by recycle() or when the object is freed. */
+    int release_fd[ACCEL_UMM_MAX_RELEASE_FENCES];
+    int n_release;
 };
 
 struct umm_ref {
@@ -88,6 +92,12 @@ static void drop_ref_count(struct umm_obj *o, uint32_t n)
         n = o->refs;
     o->refs -= n;
     if (o->refs == 0) {
+        if (o->n_release > 0) {
+            /* GPU consumers still hold (unsignaled) release fences: keep the
+             * dma-buf open until accel_umm_recycle() closes them. */
+            o->state = ACCEL_UMM_RELEASE_PENDING;
+            return;
+        }
         if (o->fd >= 0)
             close(o->fd);
         o->fd = -1;
@@ -149,6 +159,8 @@ int accel_umm_register(int32_t client_id, const tva_hw_frame_desc_t *desc,
     o->refs = 1;
     o->state = ACCEL_UMM_PRODUCER_OWNED;
     o->fence_fd = -1;
+    o->n_release = 0;
+    memset(o->release_fd, 0xff, sizeof(o->release_fd));
 
     r->ubo_id = o->id;
     r->count = 1;
@@ -200,6 +212,100 @@ int accel_umm_publish(uint64_t ubo_id, int fence_fd)
     }
     o->fence_fd = held;
     o->state = ACCEL_UMM_READY;
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
+int accel_umm_acquire_fence(uint64_t ubo_id, int *fd_out)
+{
+    if (!fd_out)
+        return -EINVAL;
+    pthread_mutex_lock(&g_lock);
+    struct umm_obj *o = find_obj(ubo_id);
+    if (!o || !o->in_use) {
+        pthread_mutex_unlock(&g_lock);
+        return -ENOENT;
+    }
+    if (o->fence_fd < 0) {
+        *fd_out = -1;           /* CPU-complete: nothing to wait on */
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    int dup = fcntl(o->fence_fd, F_DUPFD_CLOEXEC, 0);
+    if (dup < 0) {
+        pthread_mutex_unlock(&g_lock);
+        return -errno;
+    }
+    *fd_out = dup;              /* one dup PER consumer; original stays */
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
+int accel_umm_release_fence(uint64_t ubo_id, int fence_fd)
+{
+    if (fence_fd < 0)
+        return -EINVAL;
+    pthread_mutex_lock(&g_lock);
+    struct umm_obj *o = find_obj(ubo_id);
+    if (!o || !o->in_use) {
+        pthread_mutex_unlock(&g_lock);
+        return -ENOENT;
+    }
+    if (o->n_release >= ACCEL_UMM_MAX_RELEASE_FENCES) {
+        pthread_mutex_unlock(&g_lock);
+        return -ENOMEM;
+    }
+    int dup = fcntl(fence_fd, F_DUPFD_CLOEXEC, 0);
+    if (dup < 0) {
+        pthread_mutex_unlock(&g_lock);
+        return -errno;
+    }
+    o->release_fd[o->n_release++] = dup;
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
+int accel_umm_pending_release(uint64_t ubo_id, int *n_out)
+{
+    if (!n_out)
+        return -EINVAL;
+    pthread_mutex_lock(&g_lock);
+    struct umm_obj *o = find_obj(ubo_id);
+    if (!o || !o->in_use) {
+        pthread_mutex_unlock(&g_lock);
+        return -ENOENT;
+    }
+    *n_out = o->n_release;
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
+int accel_umm_recycle(uint64_t ubo_id)
+{
+    pthread_mutex_lock(&g_lock);
+    struct umm_obj *o = find_obj(ubo_id);
+    if (!o || !o->in_use) {
+        pthread_mutex_unlock(&g_lock);
+        return -ENOENT;
+    }
+    if (o->refs != 0 || o->state != ACCEL_UMM_RELEASE_PENDING) {
+        pthread_mutex_unlock(&g_lock);
+        return -EINVAL;         /* consumers still hold it / wrong state */
+    }
+    for (int i = 0; i < o->n_release; i++)
+        if (o->release_fd[i] >= 0)
+            close(o->release_fd[i]);
+    o->n_release = 0;
+    memset(o->release_fd, 0xff, sizeof(o->release_fd));
+    o->state = ACCEL_UMM_FREE;
+    o->in_use = 0;
+    if (o->fence_fd >= 0)
+        close(o->fence_fd);     /* registry copy of the ACQUIRE fence */
+    o->fence_fd = -1;
+    if (o->fd >= 0)
+        close(o->fd);
+    o->fd = -1;
+    g_stats.total_released++;
     pthread_mutex_unlock(&g_lock);
     return 0;
 }
@@ -371,6 +477,11 @@ void accel_umm_reset(void)
             close(g_objs[i].fd);
         if (g_objs[i].in_use && g_objs[i].fence_fd >= 0)
             close(g_objs[i].fence_fd);
+        for (int k = 0; k < g_objs[i].n_release; k++)
+            if (g_objs[i].release_fd[k] >= 0)
+                close(g_objs[i].release_fd[k]);
+        g_objs[i].n_release = 0;
+        memset(g_objs[i].release_fd, 0xff, sizeof(g_objs[i].release_fd));
         g_objs[i].in_use = 0;
         g_objs[i].fd = -1;
         g_objs[i].fence_fd = -1;
