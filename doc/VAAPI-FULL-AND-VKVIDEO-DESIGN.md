@@ -1,6 +1,6 @@
 # 完整 VA-API 模拟与 Vulkan Video 演进设计
 
-> 状态：**分阶段实施中** —— Phase 0 已落地；Phase 1 已推进（H.264/HEVC 接线，结构性缺失字段仍 fail-closed）；Phase 3 的本地 VPP、surface/image、display/buffer/sync/copy、PutSurface 与“非 MF 零 UNIMPLEMENTED”已完成并实测；Phase 2（dma-buf 导出）与 Vulkan Video 未做 · 更新于 2026-12-31
+> 状态：**分阶段实施中** —— Phase 0 已落地；Phase 1 已推进到 VA-API 信息论边界（结构性缺失字段仍 fail-closed）；Phase 2 的 dma-buf / DRM PRIME 导出 MVP 已完成并真机实测（`vaExportSurfaceHandle` 返回真实 dma-buf fd；`vaAcquireBufferHandle`/fence 与真零拷贝仍未做）；Phase 3 的本地 VPP、surface/image、display/buffer/sync/copy、PutSurface 与“非 MF 零 UNIMPLEMENTED”已完成并实测；Vulkan Video 未开始 · 更新于 2026-12-31
 > 前提：当前 `tva_drv_video.so` 已支持 H.264/HEVC/AV1/VP8/VP9 解码与 H.264/HEVC
 > 编码（见 `使用文档.md` §2），但离“完整模拟 VA-API、应用零特殊适配”还有差距；
 > Vulkan Video（`VK_KHR_video_*`）列为后续阶段。
@@ -31,12 +31,12 @@
 |---|---|---|
 | 解码 | H.264 / HEVC Main(Main10 声明) / AV1 Profile0 / VP8 / VP9 Profile0 | 10-bit 实际路径未验证；VP9 Profile1/2/3、AV1 Profile1、HEVC 10-bit 需验证/补齐；多 slice/分辨率切换边界 |
 | 编码 | H.264 Baseline/Main/High、HEVC Main | 码率控制模式、B 帧、GOP 精细控制、HEVC 10-bit、预览/查询参数补全 |
-| Surface / Image | Create/Destroy/Derive/Get/Put/Lock/Unlock/Copy、PutSurface(X11) | `vaExportSurfaceHandle` / `vaAcquireBufferHandle` 返回 `UNSUPPORTED_MEMORY_TYPE`（无 dma-buf fd，待 Phase 2）；无 fence |
+| Surface / Image | Create/Destroy/Derive/Get/Put/Lock/Unlock/Copy、PutSurface(X11)、`vaExportSurfaceHandle(DRM_PRIME_2)` 返回真实 dma-buf fd（Phase 2 MVP） | `vaAcquireBufferHandle` 仍返回 `UNSUPPORTED_MEMORY_TYPE`（未实现 VABuffer dma-buf 句柄）；无 fence（fence=0，CPU 同步完成） |
 | VPP | 本地 NV12 缩放/裁剪/背景填充（`VAProfileNone`/`VAEntrypointVideoProc`） | 附加滤镜模块（降噪/锐化/去隔行/procamp 等）未实现、不广告并以 `UNSUPPORTED_FILTER` 拒绝；输入输出像素格式目前为 NV12 |
 | 状态机/查询 | Sync/SyncSurface2/SyncBuffer/QueryStatus/QuerySurfaceError/QuerySurfaceAttributes/GetSurfaceAttributes | 超时按 `timeout_ns` 返回 `TIMEDOUT`；被跳过的 surface 立即失败 |
 | 显示/其他 | Display 属性（`VADisplayAttribCopy` 只读）、Subpicture 0 能力语义 | `vaGetDisplayAttributes`/`vaSetDisplayAttributes` 对非支持项返回 `ATTR_NOT_SUPPORTED`；Multi-frame 按 `va.h` 规范保留 `UNIMPLEMENTED` |
 | 参数集自给 | H.264 默认自动恢复（无需 `TVA_VA_SPS_SYNTH`）或 `TVA_VA_PS_FILE`；HEVC/AV1 仍靠 `TVA_VA_PS_FILE` 或码流内带参数集 | H.264 `override=0` 且 VA 报 l0=0 时 PPS 默认 L0 不可知（fail-closed）；HEVC extras / AV1 序列 extras 与 `refresh_frame_flags` 不在 VA-API 中，不可凭空猜测 |
-| 零拷贝 | 帧经 memfd 环拷贝进驱动 surface | 依赖 dma-buf/DRM PRIME（UMM/UBO、AHardwareBuffer 导出） |
+| 零拷贝 | surface 后备可以是原生 daemon 分配的 AHardwareBuffer dma-buf，可经 `vaExportSurfaceHandle` 导出 fd | 仍不是端到端零拷贝：MediaCodec 输出是 ByteBuffer，daemon 写 memfd 环，驱动再拷入 dma-buf 后备的 surface；真零拷贝需 MediaCodec Surface/ImageReader 输出 |
 
 ### 2.2 参数集问题的本质
 
@@ -80,8 +80,13 @@ UNSUPP  vaCreateConfig(None/VideoProc)  (即 VPP 未实现)
 **2026-12-31 实测基线**（`summary` 行）：
 
 ```
+# 无 daemon（离线；vaExportSurfaceHandle 无 dma-buf 后备）
 summary: 69 PASS, 0 FAIL, 0 UNIMPL, 2 UNSUPP
 UNSUPP  vaExportSurfaceHandle(DRM_PRIME_2)   -> VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE (0x24)
+UNSUPP  vaAcquireBufferHandle                -> VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE (0x24)
+
+# 有支持 ACCEL_CAP_DMABUF 的 daemon（Phase 2 MVP 落地后）
+summary: 70 PASS, 0 FAIL, 0 UNIMPL, 1 UNSUPP
 UNSUPP  vaAcquireBufferHandle                -> VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE (0x24)
 ```
 
@@ -90,9 +95,10 @@ UNSUPP  vaAcquireBufferHandle                -> VA_STATUS_ERROR_UNSUPPORTED_MEMO
   公开符号），已实现并绑定进 vtable。
 - **Multi-frame（MF）是唯一的例外**：`va.h` 对 `vaCreateMFContext` 明确规定
   “`VA_STATUS_ERROR_UNIMPLEMENTED` — no support for multi-frame”，驱动保留该规范
-  返回，并在 coverage 中以 `expect_st(want=UNIMPLEMENTED)` 正向断言通过（计入 69 PASS）。
-- 剩余两个 `UNSUPP` 是真 dma-buf 导出能力缺口（Phase 2）：surface 目前由容器侧
-  malloc 持有，不能塞假 fd 伪装成功。
+  返回，并在 coverage 中以 `expect_st(want=UNIMPLEMENTED)` 正向断言通过（计入 PASS）。
+- 仅剩的 `UNSUPP` 是 `vaAcquireBufferHandle`（对 VABufferID 的 dma-buf 句柄，不在本期
+  范围，仍按规范返回 `UNSUPPORTED_MEMORY_TYPE`，不塞假 fd）。`vaExportSurfaceHandle`
+  在 daemon 支持 AHB 时返回真实 dma-buf fd（见 Phase 2）。
 
 ### Phase 1 —— 参数集自给（已推进到 VA-API 信息论边界，2026-12-31）
 
@@ -154,19 +160,58 @@ UNSUPP  vaAcquireBufferHandle                -> VA_STATUS_ERROR_UNSUPPORTED_MEMO
 历史上观测过多会话停滞（本轮曾复现并行 `stored=0`、串行全部恢复），多会话并发仍是
 独立待查项。
 
-### Phase 2 —— 内存导出 / 零拷贝 / 同步
+### Phase 2 —— 内存导出 / 零拷贝 / 同步（MVP 已完成并实测，2026-12-31）
 
-依赖前置：UMM/UBO（`src/accel_umm.c`）、dma-buf fd 下发、AHardwareBuffer 原生侧验证
-（`tools/ahbprobe.c`）、fence（sync_file）。
+设计见 `doc/DMABUF-EXPORT-DESIGN.md`。范围决断：本期 D4 验收口径是“真实 dma-buf fd +
+独立 mmap 读回正确画面”，**不是端到端零拷贝**（MediaCodec 仍是 ByteBuffer 输出）。
 
-1. `vaExportSurfaceHandle`（`DRM_PRIME_2` / `READ_ONLY` / 多层）返回真实 fd +
-   fourcc/stride/offset/modifier；`vaAcquireBufferHandle`/`vaReleaseBufferHandle`
-   按 `VADRMPRIME` 或 `VABufferInfo` 语义实现。
-2. 引入 surface 的 dma-buf 后备存储（来自 daemon 侧 UMM/UBO），驱动不再只持有
-   malloc 内存；`vaDeriveImage`/`vaMapBuffer` 对导出 buffer 正确映射。
-3. `vaSyncSurface` / `vaQuerySurfaceStatus` 与 fence 联动；跨引擎显式同步。
-4. 验收：mpv / ffmpeg `hwdownload` / Chrome `VaapiVideoDecoder` 真实播放；
-   4K60 无 CPU 拷贝（以实测数据为准，先测再优化）。
+**已实现并验证（MVP）**：
+
+1. **原生侧 AHB 分配与 fd 下发**：`src/accel_dmabuf.c`（NDK 构建带 `HAVE_AHB`，
+   链接 `-landroid`）在 Termux 原生 daemon 侧 `AHardwareBuffer_allocate`
+   （`Y8Cb8Cr8_420`，`lockPlanes` 取实际 stride/UV offset）→
+   `AHardwareBuffer_sendHandleToUnixSocket` 取 dma-buf fd → `SCM_RIGHTS` 回复。
+   `include/accel.h` 新增 `ACCEL_CAP_DMABUF`（0x8）；daemon 在 `accel_reply.caps` 中置位，
+   旧驱动/旧 daemon 互不发送新消息。`include/tva.h` 新增 32 字节定长
+   `tva_ctl_alloc_req`/`tva_ctl_alloc_resp`（`_Static_assert` 钉住），复用握手后仍打开的
+   会话 socket；协议版本号与 hello/reply/handoff 布局不变。
+2. **驱动侧 dma-buf 后备**：`tva_link.c` 实现 `tva_va_link_alloc_dmabufs()`；
+   surface 记录 `uv_off`/`map_len`/`dmabuf_fd`/`dmabuf_size`，所有 NV12 平面偏移计算
+   改用 `s->uv_off`（不再是隐含 `stride * height`；实测 720p 的 UV offset 为
+   `stride * 768`，由 AHB 高度 64 对齐决定）。建连后在已有 surface 上批量升级；
+   新建 surface 若链路已开也升级；升级失败保留 malloc 后备。
+   `TVA_VA_DMABUF=0` 可关闭 dma-buf 升级。编码帧描述新增 `uv_offset` 字段，编码后端
+   按真实 UV offset 读取。
+3. **`vaExportSurfaceHandle(DRM_PRIME_2)`**：校验 surface/descriptor/mem_type/互斥 layer
+   标志后，`dup` 出 `CLOEXEC` fd，填 `VADRMPRIMESurfaceDescriptor`（NV12，stride/UV offset
+   取自实际 AHB 布局，modifier=0 线性，单 object）。支持默认/`SEPARATE_LAYERS`
+   （R8 + GR88 两层）与 `COMPOSED_LAYERS`（单层 NV12 双 plane）；导出 fd 独立 mmap 能
+   逐字节读回 `LockSurface` 写入图案与 VPP 输出。无 daemon/旧 daemon/`TVA_VA_DMABUF=0`
+   仍返回 `UNSUPPORTED_MEMORY_TYPE`。
+4. **真机实测（2026-12-31，原生 daemon 带 AHB 重启后）**：
+   - `check-export`（1300×730 非 64 对齐高度）：**28 PASS, 0 FAIL**，含 fd target 为
+     `/dmabuf:*`、`FD_CLOEXEC`、fstat 大小、`LockSurface` 布局一致、VPP 1:1 输出经
+     导出 fd 独立 mmap 逐字节一致、SEPARATE/COMPOSED 与全部负向错误码；
+     `TVA_VA_DMABUF=0` 单独运行 **1 PASS, 0 FAIL**（返回 `UNSUPPORTED_MEMORY_TYPE`）。
+   - `check-coverage`（有 daemon）：**70 PASS, 0 FAIL, 0 UNIMPL, 1 UNSUPP**。
+   - 串行 ffmpeg 帧数矩阵全部符合：H.264 90/90、HEVC 2K 30/30、HEVC 4K 30/30、
+     AV1 2K 30/30、AV1 4K 60/60、VP8 90/90、VP9 90/90；无 env 的 H.264/HEVC 仍按设计 0 帧。
+   - 像素级回归（dma-buf 路径，验证 `uv_off` 迁移）：H.264 / VP9 纯解码 `hwdownload`
+     对软解逐像素 **MAD = 0.0000（max 0）**（90 帧）；H.264 硬解 → `scale_vaapi=640:360`
+     → `hwdownload` 90 帧 **luma mean MAD = 0.4535**（与 Phase 3 的 0.453 一致）。
+   - smoke 11 路解码全 PASS、H.264 编码 smoke 10/10 PASS；mpv `--hwdec=vaapi-copy`
+     报告 `Using hardware decoding (vaapi-copy)`，驱动侧 32 条 `stored frame`。
+
+**Phase 2 仍未做（诚实清单）**：
+
+- **真零拷贝**：MediaCodec 输出仍是 ByteBuffer → daemon 写 memfd 环 → 驱动拷入
+  dma-buf 后备的 surface；把输出改接 Surface/ImageReader 是后续独立大改。
+- **fence / 跨引擎同步**：fence 仍为 0；`vaSyncSurface` 返回时 CPU 已写完 dma-buf，
+  导出后再读是安全的，但未引入 sync_file/显式 GPU fence。
+- **`vaAcquireBufferHandle` / `vaReleaseBufferHandle`**：VABuffer 的 dma-buf 句柄未实现，
+  继续返回 `UNSUPPORTED_MEMORY_TYPE` / `INVALID_BUFFER`。
+- **Chrome 端到端播放未复测**：导出路径已就绪并有独立 mmap/ffmpeg/mpv 证据，但尚未
+  跑真实 `scripts/chrome-tva.sh` 播放验证渲染路径是否接受该线性 NV12 dma-buf。
 
 ### Phase 3 —— VPP / Image / 能力完整性（部分已完成并实测，2026-12-31）
 
@@ -229,7 +274,8 @@ UNSUPP  vaAcquireBufferHandle                -> VA_STATUS_ERROR_UNSUPPORTED_MEMO
 - VPP 附加滤镜模块（降噪/锐化/去隔行/色调映射/procamp 等）与 NV12 以外的输入输出像素格式
   （如 P010）；rotation/blend/mirror 能力均广告为 0。
 - Subpicture 实际混合与关联。
-- `vaExportSurfaceHandle` 真 dma-buf fd（属 Phase 2，见下）。
+- `vaAcquireBufferHandle` 等 VABuffer dma-buf 句柄与 fence（属 Phase 2 剩余项，见上；
+  `vaExportSurfaceHandle` 已实现）。
 - `vaQuerySurfaceAttributes` 只报 NV12（与 `CreateSurfaces2` 实际接受的 NV12 输出一致；
   `CreateSurfaces2` 对 I420/YV12/NV21 请求也存为 NV12，`DeriveImage`/`QueryImageFormats` 如实报 NV12）。
 
@@ -280,12 +326,14 @@ UNSUPP  vaAcquireBufferHandle                -> VA_STATUS_ERROR_UNSUPPORTED_MEMO
 
 ## 6. 建议的下一步（2026-12-31 更新）
 
-1. **P0 仍是 Phase 2（dma-buf / DRM PRIME 导出与 fd 下发）**：非 MF 驱动入口已经没有
-   UNIMPLEMENTED、VPP 与本地 surface API 已补齐，Chrome 硬解只剩真实 dma-buf 导出与
-   跨边界 fd 传输这一道硬阻塞。D1（`build-ndk/ahbprobe`）必须在 **Termux 原生侧 shell**
-   执行——当前 PRoot 内看不到 `/data/data/com.termux`，容器侧无法直接完成原生验证。
+1. **Phase 2 剩余 P0**：真机 Chrome 端到端播放验证（`scripts/chrome-tva.sh`）确认
+   `VaapiVideoDecoder` 接受导出的线性 NV12 dma-buf；随后补 fence/sync_file 语义，
+   再评估把 MediaCodec 输出改接 Surface/ImageReader 实现真零拷贝（大改，单独设计）。
+   `vaAcquireBufferHandle` 可按需补 VABuffer dma-buf 句柄。
 2. Phase 1 剩余的 H.264 L0 真值（override=0 且未知时）、HEVC extras、AV1 序列/刷新标志
    属于 **VA-API 信息缺口**，不应靠猜值消除；除非改走客户端侧参数集转发或配置来源，
    保持 `TVA_VA_PS_FILE` 与 fail-closed 即可。
-3. Phase 3 可选增量：更多 VPP 滤镜（如去隔行/缩放 HQ 内核）与非 NV12 格式（按需实测再广告）；
-   Vulkan Video（Phase 4）等 Phase 2 的 dma-buf/fence 就绪后启动，避免返工。
+3. Phase 3 可选增量：更多 VPP 滤镜（如去隔行/缩放 HQ 内核）与非 NV12 格式（按需实测再广告）。
+4. **Phase 4（Vulkan Video）**：dma-buf 导出 MVP 已就绪，具备启动前端共享内存/导出基础的
+   条件；仍建议先稳定 Phase 2 的 fence 与消费端验证，再开始 `vkvideo/` ICD 与 acceld
+   侧 vk backend（路线 B）。

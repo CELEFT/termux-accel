@@ -92,6 +92,17 @@ check-coverage: all $(COVERAGE)
 	LIBVA_DRIVERS_PATH=$(CURDIR) LIBVA_DRIVER_NAME=tva ./$(COVERAGE)
 .PHONY: check-coverage
 
+# Device test for vaExportSurfaceHandle(DRM_PRIME_2) over real dma-buf fds.
+# Needs the native daemon built with HAVE_AHB (ACCEL_CAP_DMABUF) + X display.
+EXPORT_TEST := tva_va_export_test
+$(EXPORT_TEST): tva_va_export_test.c
+	$(CC) -O2 -Wall -Wextra -std=c11 -o $@ $< -lva -lva-x11 -lX11
+$(OBJ)/tva_va_export_test: tva_va_export_test.c | $(OBJ)
+	$(CC) -O2 -Wall -Wextra -std=c11 -o $@ $< -lva -lva-x11 -lX11
+check-export: all $(EXPORT_TEST)
+	LIBVA_DRIVERS_PATH=$(CURDIR) LIBVA_DRIVER_NAME=tva ./$(EXPORT_TEST)
+.PHONY: check-export
+
 # Device test for the multi-slice reference-list conflict refusal.  Needs a
 # running daemon and an X display, so it is NOT part of check-vaapi (which must
 # stay device-free).  Runs without TVA_VA_SPS_SYNTH: H.264 parameter-set recovery
@@ -105,7 +116,7 @@ test-slice-conflict: $(OBJ)/tva_va_conflict_test
 .PHONY: test-slice-conflict
 
 clean:
-	rm -rf $(OBJ) $(TARGET) $(SMOKE) $(ENCSMOKE) $(COVERAGE)
+	rm -rf $(OBJ) $(TARGET) $(SMOKE) $(ENCSMOKE) $(COVERAGE) $(EXPORT_TEST)
 
 # Exact-byte PPS tests.  The expected bytes come from the stream, never from
 # the builder: it must derive them from the input fields alone.

@@ -18,7 +18,7 @@ ffmpeg / mpv / 任意 VA-API 应用
 - **IPC**：`include/tva.h` / `include/accel.h`，双环（上行提交 / 下行结果）+
   `seq` 配对 + eventfd 唤醒。
 
-## 当前状态（2026-12-30，分支 `debug/ffmpeg-syncsurface-stall`）
+## 当前状态（2026-12-31，分支 `debug/ffmpeg-syncsurface-stall`）
 
 解码与编码主链路均已在真机（vivo V2352A / 高通 SM8635 / Android 14）验证：
 
@@ -28,12 +28,15 @@ ffmpeg / mpv / 任意 VA-API 应用
 | H.264 编码（`tva_va_enc_smoke` + 独立 ffmpeg 解码回读） | ✅ 实测通过 |
 | 守护进程 / IPC / 版本协商 / 生命周期脚本 / harness | ✅ 已验证 |
 | Chrome 加载 tva 驱动并选中 `VaapiVideoDecoder` | ✅ 已打通（`scripts/chrome-tva.sh`） |
-| Chrome 真正硬解播放（`vaExportSurfaceHandle` / dma-buf 导出） | ❌ **未实现**，当前回退软解 |
-| fence / 零拷贝渲染管线（videopipe） | ❌ 仅设计稿（`doc/VIDEOPIPE-DESIGN.md`） |
+| `vaExportSurfaceHandle(DRM_PRIME_2)` / dma-buf 导出 | ✅ **Phase 2 MVP 已实现并实测**（`check-export` 28 PASS；原生 daemon AHB 分配 + fd 下发，导出 fd 独立 mmap 读回正确画面） |
+| Chrome 真正硬解播放（端到端） | ⚠️ 导出已就绪，**尚未用真实 Chrome 复测** |
+| fence / 真零拷贝渲染管线（videopipe） | ❌ fence 仍为 0；MediaCodec 仍 ByteBuffer 输出经 memfd 环拷入 dma-buf 后备（`doc/VIDEOPIPE-DESIGN.md`） |
 | 微内核实验性脚手架（UMM/UBO 注册表 + 断连回收 + 单测） | 🧪 已加入（`doc/MICROKERNEL-EXPERIMENT.md`） |
 
-**唯一的实质阻塞是 dma-buf / DRM PRIME 导出**，其余是已登记的覆盖边界与性能项。
-细节见 `HANDOFF.md`（现状交接）与 `NEXT-AGENT.md`（下一轮任务书）。
+**Phase 2 的 dma-buf 导出 MVP 已完成**；剩余是 Chrome 实播验证、fence/sync_file、真零拷贝
+与 `vaAcquireBufferHandle`，以及已登记的覆盖边界与性能项。
+细节见 `HANDOFF.md`（现状交接）、`NEXT-AGENT.md`（下一轮任务书）与
+`doc/DMABUF-EXPORT-DESIGN.md`（Phase 2 设计与实测）。
 
 **先读 [使用文档.md](使用文档.md)**：构建、守护进程参数、每种编码的 ffmpeg 命令、
 环境变量、故障排查、已知限制。
@@ -44,9 +47,10 @@ ffmpeg / mpv / 任意 VA-API 应用
 # 驱动与离线单元测试（无需设备）
 make -C vaapi all
 make -C vaapi check-vaapi
-make -C vaapi check-coverage   # VA-API 入口覆盖审计（需 DISPLAY，无需 daemon）
+make -C vaapi check-coverage   # VA-API 入口覆盖审计（需 DISPLAY；有 daemon 时额外验证导出 fd）
+make -C vaapi check-export     # dma-buf 导出设备测试（需带 AHB 的 daemon + DISPLAY）
 
-# 需要：acceld 在 Termux 原生侧运行，容器内 DISPLAY 可用
+# 需要：acceld 在 Termux 原生侧运行（dma-buf 导出需带 HAVE_AHB 的 NDK 构建），容器内 DISPLAY 可用
 export LIBVA_DRIVERS_PATH=$PWD/vaapi LIBVA_DRIVER_NAME=tva
 export DISPLAY=:0 TVA_VA_SLOT_BYTES=13000000
 vaapi/tva_va_smoke testdata/h264_baseline.h264 1280 720 h264
@@ -65,6 +69,7 @@ vaapi/tva_va_smoke samples/real_av1_4k_60f.ivf 3840 2160 av1
 | `doc/MICROKERNEL-EXPERIMENT.md` | 微内核实验性功能：UMM/UBO 注册表与客户端断连回收 |
 | `doc/CONFIG-DESIGN.md` | 启动简化与 `acceld.conf` 配置文件设计 |
 | `doc/VAAPI-FULL-AND-VKVIDEO-DESIGN.md` | 完整 VA-API 模拟与 Vulkan Video 演进方案 |
+| `doc/DMABUF-EXPORT-DESIGN.md` | Phase 2 dma-buf / DRM PRIME 导出设计与实测结果 |
 | `doc/CODEC-SYNTH-TASK.md` | 参数集合成器的历史任务简报 |
 
 ## 目录
@@ -72,8 +77,8 @@ vaapi/tva_va_smoke samples/real_av1_4k_60f.ivf 3840 2160 av1
 | 路径 | 内容 |
 |---|---|
 | `include/` | `tva.h`（双环 / fd 握手）、`accel.h`（后端抽象 / wire ABI） |
-| `src/` | `acceld.c`、`backend_mediacodec.c`（解码）、`backend_mediacodec_enc.c`（编码）、`tva.c`、`accel.c`、`probe.c`、`client.c` |
-| `vaapi/` | 容器侧驱动、参数集合成器、smoke 工具与 7 套离线单测 |
+| `src/` | `acceld.c`、`accel_dmabuf.c`（原生侧 AHB→dma-buf）、`backend_mediacodec.c`（解码）、`backend_mediacodec_enc.c`（编码）、`tva.c`、`accel.c`、`probe.c`、`client.c` |
+| `vaapi/` | 容器侧驱动、参数集合成器、smoke 工具、导出/覆盖测试与 8 套离线单测 |
 | `tools/` | `mcprobe.c`、`ahbprobe.c`、`drm_shim_tva.c` |
 | `scripts/` | `build-ndk.sh`、`gen-test-streams.sh`、`bench-vaapi.sh`、`chrome-tva.sh`、生命周期脚本等 |
 | `samples/` | 真实 AV1 4K 视频样本 |

@@ -52,6 +52,7 @@ typedef enum {
 #define ACCEL_CAP_UPLINK     0x00000001u   /* an uplink ring is available */
 #define ACCEL_CAP_FENCE      0x00000002u   /* fences are honoured */
 #define ACCEL_CAP_MULTI_SLOT 0x00000004u   /* more than one frame in flight */
+#define ACCEL_CAP_DMABUF     0x00000008u   /* session socket accepts DMABUF control requests */
 
 /*
  * The v1 prefix.  EVERY version of the hello starts with exactly these 32
@@ -305,7 +306,8 @@ struct accel_enc_frame {
     uint32_t width, height;
     uint32_t stride;
     uint32_t layout;        /* ACCEL_LAYOUT_* of the payload */
-    uint32_t _rsvd[4];      /* keep this 32 bytes */
+    uint32_t uv_offset;     /* byte offset of UV plane; 0 = stride * height */
+    uint32_t _rsvd[3];      /* keep this 32 bytes */
 };
 
 /* ---------------------------------------------- experimental microkernel --

@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <X11/Xlib.h>
 #include <va/va.h>
@@ -349,12 +350,33 @@ int main(void)
                 report_bool("put", "XCreateSimpleWindow", 0);
             }
 
-            report("export", "vaExportSurfaceHandle(DRM_PRIME_2)",
-                   vaExportSurfaceHandle(dpy, sid,
-                       VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-                       VA_EXPORT_SURFACE_READ_ONLY |
-                       VA_EXPORT_SURFACE_SEPARATE_LAYERS,
-                       &(VADRMPRIMESurfaceDescriptor){0}));
+            {
+                /* With a dma-buf-capable daemon running this returns a real
+                 * descriptor; without one (offline coverage run) or with an
+                 * old daemon it must still report UNSUPPORTED_MEMORY_TYPE. */
+                VADRMPRIMESurfaceDescriptor edesc;
+                memset(&edesc, 0, sizeof(edesc));
+                VAStatus est = vaExportSurfaceHandle(dpy, sid,
+                    VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                    VA_EXPORT_SURFACE_READ_ONLY |
+                    VA_EXPORT_SURFACE_SEPARATE_LAYERS, &edesc);
+                if (est == VA_STATUS_SUCCESS) {
+                    int ok = edesc.num_objects >= 1 &&
+                             edesc.objects[0].fd >= 0 &&
+                             edesc.fourcc == VA_FOURCC_NV12 &&
+                             edesc.width == 1280 && edesc.height == 720 &&
+                             edesc.num_layers == 2;
+                    report_bool("export",
+                                "vaExportSurfaceHandle(DRM_PRIME_2) dma-buf",
+                                ok);
+                    for (uint32_t oi = 0; oi < edesc.num_objects && oi < 4;
+                         oi++)
+                        if (edesc.objects[oi].fd >= 0)
+                            close(edesc.objects[oi].fd);
+                } else {
+                    report("export", "vaExportSurfaceHandle(DRM_PRIME_2)", est);
+                }
+            }
 
             report("decode", "vaDestroySurfaces",
                    vaDestroySurfaces(dpy, &sid, 1));

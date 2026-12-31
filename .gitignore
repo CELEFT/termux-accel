@@ -15,3 +15,4 @@ testdata/
 vaapi/tva_va_smoke
 vaapi/tva_va_enc_smoke
 vaapi/tva_va_coverage
+vaapi/tva_va_export_test

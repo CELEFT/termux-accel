@@ -1,7 +1,11 @@
 # VIDEOPIPE 渲染管线：设想与边界
 
-> 状态：**设想，未实现**。本文只界定目标、依赖顺序和验证方法，
-> 不承诺时间，也不代表任何代码已经存在。
+> 状态：**设想，未实现（零拷贝管线本体）**。本文只界定目标、依赖顺序和验证方法。
+> **2026-12-31 更新**：D1（原生侧 AHB 分配/fd 往返）、D2（dma-buf fd 下发 ABI，复用会话
+> socket + `SCM_RIGHTS`，`ACCEL_CAP_DMABUF`）、D3（`vaExportSurfaceHandle(DRM_PRIME_2)`
+> 返回真实 dma-buf fd）已实现并真机验证；D4 完成“导出 fd 独立 mmap 读回正确画面”，
+> 但真实 Chrome 播放与 MediaCodec 输出改接 Surface/ImageReader 的**真零拷贝**尚未做。
+> 实现与实测见 `doc/DMABUF-EXPORT-DESIGN.md`；本文第 2 章以下保留原始设想。
 
 ## 1. 目标
 

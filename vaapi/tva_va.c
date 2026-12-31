@@ -32,6 +32,7 @@
 #include "tva_h264_slice.h"
 
 #include <va/va_backend_vpp.h>
+#include <va/va_drmcommon.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 
@@ -43,11 +44,14 @@
 #include <va/va_enc_hevc.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 /* --------------------------------------------------------------- logging */
 static int va_debug_on(void)
@@ -103,10 +107,14 @@ static const struct prof_ent k_prof_entries[] = {
 struct tva_va_surface {
     int             used;
     int             width, height;   /* visible */
-    int             stride;          /* ours, 64-byte aligned */
+    int             stride;          /* row pitch in bytes */
+    size_t          uv_off;          /* byte offset of the UV plane */
     int             format;
-    size_t          bytes;
+    size_t          bytes;           /* logical visible bytes */
     uint8_t        *mem;
+    size_t          map_len;         /* mmap length when dma-buf backed */
+    int             dmabuf_fd;       /* owned dma-buf fd, -1 = malloc-backed */
+    uint32_t        dmabuf_size;     /* total dma-buf size from fstat */
     VASurfaceStatus status;
     /* Set when this surface was handed to an encoder, so vaSyncSurface knows
      * which direction it is waiting on.  The surface id alone cannot tell:
@@ -312,7 +320,12 @@ static int id_alloc_ctx(struct tva_va_driver *d)
 static int id_alloc_surf(struct tva_va_driver *d)
 {
     for (int i = 0; i < TVA_VA_MAX_SURFACES; i++)
-        if (!d->surf[i].used) { memset(&d->surf[i], 0, sizeof(d->surf[i])); d->surf[i].used = 1; return i + 1; }
+        if (!d->surf[i].used) {
+            memset(&d->surf[i], 0, sizeof(d->surf[i]));
+            d->surf[i].dmabuf_fd = -1;
+            d->surf[i].used = 1;
+            return i + 1;
+        }
     return 0;
 }
 static int id_alloc_buf(struct tva_va_driver *d)
@@ -383,6 +396,8 @@ static int pend_take_coded(struct tva_va_driver *d, uint64_t seq, VABufferID *ou
 }
 
 /* ------------------------------------------------------------------ link */
+static void surf_upgrade_all_dmabuf(struct tva_va_driver *d);
+
 static struct tva_va_link *link_of(struct tva_va_driver *d,
                                    enum tva_va_intent intent)
 {
@@ -394,6 +409,11 @@ static struct tva_va_link *link_of(struct tva_va_driver *d,
                 d->link.version, d->link.caps,
                 (size_t)tva_ring_of(d->link.ch, TVA_RING_DOWN)->slot_size,
                 d->link.up_slot);
+            /* Existing surfaces were created before the session existed (and
+             * therefore malloc-backed); upgrade them now that the daemon can
+             * hand out dma-buf fds. */
+            if (d->link.caps & ACCEL_CAP_DMABUF)
+                surf_upgrade_all_dmabuf(d);
         } else {
             DBG("no daemon: %s", d->link.why);
         }
@@ -414,6 +434,36 @@ static struct tva_va_link *link_require(struct tva_va_driver *d,
 }
 
 /* ------------------------------------------------------------- surfaces */
+#define TVA_DRM_FORMAT_R8   0x20203852u
+#define TVA_DRM_FORMAT_GR88 0x38385247u
+#define TVA_DRM_FORMAT_NV12 0x3231564eu
+
+static int dmabuf_enabled(void)
+{
+    const char *e = getenv("TVA_VA_DMABUF");
+    return !(e && *e && !strcmp(e, "0"));
+}
+
+static void surf_free_mem(struct tva_va_surface *s)
+{
+    if (!s)
+        return;
+    if (s->dmabuf_fd >= 0) {
+        if (s->mem && s->map_len)
+            munmap(s->mem, s->map_len);
+        close(s->dmabuf_fd);
+    } else {
+        free(s->mem);
+    }
+    s->mem = NULL;
+    s->map_len = 0;
+    s->dmabuf_fd = -1;
+    s->dmabuf_size = 0;
+    s->bytes = 0;
+    s->uv_off = 0;
+    s->stride = 0;
+}
+
 static int surf_alloc_mem(struct tva_va_surface *s, int w, int h)
 {
     /* Even dimensions: YUV420 has no representation for an odd chroma plane,
@@ -423,10 +473,192 @@ static int surf_alloc_mem(struct tva_va_surface *s, int w, int h)
     s->width  = w;
     s->height = h;
     s->stride = (w + 63) & ~63;
-    s->bytes  = (size_t)s->stride * (size_t)h * 3 / 2;
+    s->uv_off = (size_t)s->stride * (size_t)h;
+    s->bytes  = s->uv_off + (size_t)s->stride * (size_t)(h / 2);
     s->mem    = calloc(1, s->bytes);
-    if (!s->mem) { s->bytes = 0; return -1; }
+    s->map_len = 0;
+    s->dmabuf_fd = -1;
+    s->dmabuf_size = 0;
+    if (!s->mem) { s->bytes = 0; s->uv_off = 0; s->stride = 0; return -1; }
     return 0;
+}
+
+static int surf_has_aliased_buffer(struct tva_va_driver *d, VASurfaceID sid)
+{
+    for (int i = 0; i < TVA_VA_MAX_BUFFERS; i++)
+        if (d->buf[i].used && d->buf[i].aliases_surface &&
+            d->buf[i].surface == sid)
+            return 1;
+    return 0;
+}
+
+static int surf_attach_dmabuf(struct tva_va_surface *s,
+                              const struct tva_ctl_alloc_resp *info, int fd)
+{
+    if (!s || !s->mem || s->dmabuf_fd >= 0 || fd < 0 || !info)
+        return -1;
+    size_t stride = info->stride;
+    size_t uv_off = info->uv_offset;
+    if (stride < (size_t)s->width || (stride & 1u) || stride > 65536)
+        return -1;
+    if ((uv_off & 1u) || uv_off > info->size)
+        return -1;
+    if (uv_off < stride * (size_t)s->height)
+        return -1;
+    size_t bytes = uv_off + stride * (size_t)(s->height / 2);
+    if (bytes > info->size)
+        return -1;
+
+    void *m = mmap(NULL, info->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED)
+        return -1;
+
+    uint8_t *old = s->mem;
+    int old_stride = s->stride;
+    size_t old_uv = s->uv_off;
+    for (int y = 0; y < s->height; y++)
+        memcpy((uint8_t *)m + (size_t)y * stride,
+               old + (size_t)y * (size_t)old_stride, (size_t)s->width);
+    for (int y = 0; y < s->height / 2; y++)
+        memcpy((uint8_t *)m + uv_off + (size_t)y * stride,
+               old + old_uv + (size_t)y * (size_t)old_stride,
+               (size_t)s->width);
+    free(old);
+
+    s->mem = m;
+    s->stride = (int)stride;
+    s->uv_off = uv_off;
+    s->bytes = bytes;
+    s->map_len = info->size;
+    s->dmabuf_size = info->size;
+    s->dmabuf_fd = fd;
+    return 0;
+}
+
+/* Upgrade up to n same-sized surfaces in one control request (chunked to
+ * TVA_CTL_MAX_FDS).  Returns the number upgraded. */
+static int surf_try_dmabuf_batch(struct tva_va_driver *d,
+                                 struct tva_va_surface **list, int n)
+{
+    if (n <= 0 || !d || !dmabuf_enabled() || !d->link.ch ||
+        !(d->link.caps & ACCEL_CAP_DMABUF))
+        return 0;
+
+    int done = 0;
+    for (int off = 0; off < n; ) {
+        struct tva_va_surface *chunk[TVA_CTL_MAX_FDS];
+        int cn = 0;
+        int w = list[off]->width, h = list[off]->height;
+        while (off < n && cn < (int)TVA_CTL_MAX_FDS) {
+            struct tva_va_surface *s = list[off++];
+            if (!s || !s->mem || s->dmabuf_fd >= 0 ||
+                s->width != w || s->height != h)
+                continue;
+            if (surf_has_aliased_buffer(d, (VASurfaceID)(s - d->surf + 1)))
+                continue;
+            chunk[cn++] = s;
+        }
+        if (!cn)
+            continue;
+
+        struct tva_ctl_alloc_resp resp;
+        int fds[TVA_CTL_MAX_FDS];
+        for (int i = 0; i < (int)TVA_CTL_MAX_FDS; i++)
+            fds[i] = -1;
+        if (tva_va_link_alloc_dmabufs(&d->link, (uint32_t)w, (uint32_t)h,
+                                      (uint32_t)cn, &resp, fds) < 0) {
+            for (int i = 0; i < cn; i++)
+                if (fds[i] >= 0)
+                    close(fds[i]);
+            DBG("dmabuf alloc for %ux%u x%d failed: %s", w, h, cn,
+                d->link.why);
+            break;
+        }
+        int okc = 0;
+        for (int i = 0; i < cn; i++) {
+            if (fds[i] >= 0 &&
+                surf_attach_dmabuf(chunk[i], &resp, fds[i]) == 0) {
+                okc++;
+            } else if (fds[i] >= 0) {
+                close(fds[i]);
+            }
+        }
+        done += okc;
+        if (okc < cn)
+            break;
+    }
+    if (done)
+        DBG("upgraded %d surface(s) to dma-buf", done);
+    return done;
+}
+
+static void surf_upgrade_all_dmabuf(struct tva_va_driver *d)
+{
+    if (!dmabuf_enabled() || !d->link.ch ||
+        !(d->link.caps & ACCEL_CAP_DMABUF))
+        return;
+    for (;;) {
+        int first = -1;
+        for (int i = 0; i < TVA_VA_MAX_SURFACES; i++) {
+            struct tva_va_surface *s = &d->surf[i];
+            if (s->used && s->mem && s->dmabuf_fd < 0 &&
+                !surf_has_aliased_buffer(d, (VASurfaceID)(i + 1))) {
+                first = i;
+                break;
+            }
+        }
+        if (first < 0)
+            return;
+        int w = d->surf[first].width, h = d->surf[first].height;
+        struct tva_va_surface *list[TVA_VA_MAX_SURFACES];
+        int n = 0;
+        for (int i = first; i < TVA_VA_MAX_SURFACES; i++) {
+            struct tva_va_surface *s = &d->surf[i];
+            if (s->used && s->mem && s->dmabuf_fd < 0 &&
+                s->width == w && s->height == h &&
+                !surf_has_aliased_buffer(d, (VASurfaceID)(i + 1)))
+                list[n++] = s;
+        }
+        int done = surf_try_dmabuf_batch(d, list, n);
+        if (done <= 0 || done < n)
+            return;
+    }
+}
+
+static int driver_has_encode_target(struct tva_va_driver *d)
+{
+    for (int i = 0; i < TVA_VA_MAX_CONTEXTS; i++)
+        if (d->ctx[i].used && d->ctx[i].entry == VAEntrypointEncSlice)
+            return 1;
+    for (int i = 0; i < TVA_VA_MAX_CONFIGS; i++)
+        if (d->cfg[i].used && d->cfg[i].entry == VAEntrypointEncSlice)
+            return 1;
+    return 0;
+}
+
+static int surf_ensure_dmabuf(struct tva_va_driver *d, struct tva_va_surface *s,
+                              VASurfaceID sid)
+{
+    if (!s || !s->mem)
+        return 0;
+    if (s->dmabuf_fd >= 0)
+        return 1;
+    if (!dmabuf_enabled())
+        return 0;
+    if (surf_has_aliased_buffer(d, sid))
+        return 0;
+    if (!d->link.ch) {
+        /* Do not hijack an encode session: only open a decode session for
+         * export when no encoder was configured on this driver instance. */
+        if (driver_has_encode_target(d))
+            return 0;
+        (void)link_of(d, TVA_VA_DECODE);
+    }
+    if (d->link.ch && (d->link.caps & ACCEL_CAP_DMABUF)) {
+        struct tva_va_surface *one = s;
+        (void)surf_try_dmabuf_batch(d, &one, 1);
+    }
+    return s->dmabuf_fd >= 0;
 }
 
 /* Store one decoder frame into a surface, repacking from the decoder's
@@ -473,7 +705,7 @@ static int surf_store_frame(struct tva_va_driver *d, VASurfaceID sid,
         if (so + (size_t)w > len) return -1;
         memcpy(s->mem + (size_t)y * (size_t)s->stride, src + so, (size_t)w);
     }
-    uint8_t *dst_uv = s->mem + (size_t)s->stride * (size_t)s->height;
+    uint8_t *dst_uv = s->mem + s->uv_off;
     for (int y = 0; y < h / 2; y++) {
         size_t so = uv_off + (size_t)y * (size_t)stride;
         if (so + (size_t)w > len) return -1;
@@ -1022,6 +1254,7 @@ static VAStatus enc_end_picture(struct tva_va_driver *d, struct tva_va_context *
     fh.height = (uint32_t)s->height;
     fh.stride = (uint32_t)s->stride;
     fh.layout = ACCEL_LAYOUT_NV12;
+    fh.uv_offset = (uint32_t)s->uv_off;
 
     uint64_t seq = 0;
     if (enc_submit(d, l, c, ACCEL_KIND_ENCFRAME, &fh, sizeof(fh),
@@ -1047,7 +1280,8 @@ static VAStatus tva_Terminate(VADriverContextP ctx)
     struct tva_va_driver *d = D(ctx);
     if (!d) return VA_STATUS_SUCCESS;
     for (int i = 0; i < TVA_VA_MAX_SURFACES; i++)
-        free(d->surf[i].mem);
+        if (d->surf[i].used)
+            surf_free_mem(&d->surf[i]);
     for (int i = 0; i < TVA_VA_MAX_BUFFERS; i++)
         if (!d->buf[i].aliases_surface)
             free(d->buf[i].data);
@@ -1258,9 +1492,18 @@ static VAStatus make_surfaces(struct tva_va_driver *d, unsigned int format,
     if (made < num) {
         for (unsigned int i = 0; i < made; i++) {
             struct tva_va_surface *s = surf_get(d, surfaces[i]);
-            if (s) { free(s->mem); memset(s, 0, sizeof(*s)); }
+            if (s) { surf_free_mem(s); memset(s, 0, sizeof(*s)); s->dmabuf_fd = -1; }
         }
         return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+    }
+    if (made && d->link.ch && (d->link.caps & ACCEL_CAP_DMABUF) &&
+        dmabuf_enabled()) {
+        struct tva_va_surface *list[TVA_VA_MAX_SURFACES];
+        if (made <= TVA_VA_MAX_SURFACES) {
+            for (unsigned int i = 0; i < made; i++)
+                list[i] = surf_get(d, surfaces[i]);
+            (void)surf_try_dmabuf_batch(d, list, (int)made);
+        }
     }
     DBG("CreateSurfaces %ux%u x%u", width, height, num);
     return VA_STATUS_SUCCESS;
@@ -1327,8 +1570,9 @@ static VAStatus tva_DestroySurfaces(VADriverContextP ctx, VASurfaceID *list,
             rc = VA_STATUS_ERROR_SURFACE_BUSY;
             continue;
         }
-        free(s->mem);
+        surf_free_mem(s);
         memset(s, 0, sizeof(*s));
+        s->dmabuf_fd = -1;
     }
     return rc;
 }
@@ -1572,7 +1816,7 @@ static VAStatus tva_DeriveImage(VADriverContextP ctx, VASurfaceID sid,
     im->img.pitches[0] = (unsigned int)s->stride;
     im->img.pitches[1] = (unsigned int)s->stride;
     im->img.offsets[0] = 0;
-    im->img.offsets[1] = (unsigned int)((size_t)s->stride * (size_t)s->height);
+    im->img.offsets[1] = (unsigned int)s->uv_off;
     im->surface = sid;
     *image = im->img;
     DBG("DeriveImage surface=%u -> image=%u buf=%u (aliases surface memory)",
@@ -1628,8 +1872,7 @@ static VAStatus tva_GetImage(VADriverContextP ctx, VASurfaceID sid,
     unsigned int cx = (unsigned int)x & ~1u, cy = (unsigned int)y & ~1u;
     for (unsigned int r = 0; r < ch; r++) {
         size_t doff = im->img.offsets[1] + (size_t)r * im->img.pitches[1];
-        size_t soff = (size_t)s->stride * (size_t)s->height
-                    + (size_t)(cy / 2 + r) * (size_t)s->stride + cx;
+        size_t soff = s->uv_off + (size_t)(cy / 2 + r) * (size_t)s->stride + cx;
         if (doff + cw > b->size) return VA_STATUS_ERROR_INVALID_PARAMETER;
         memcpy(dst + doff, s->mem + soff, cw);
     }
@@ -1681,8 +1924,7 @@ static VAStatus tva_PutImage(VADriverContextP ctx, VASurfaceID sid,
     unsigned int dcx = (unsigned int)dx & ~1u, dcy = (unsigned int)dy / 2;
     for (unsigned int r = 0; r < ch; r++) {
         size_t soff = im->img.offsets[1] + (size_t)(scy + r) * im->img.pitches[1] + scx;
-        size_t doff = (size_t)s->stride * (size_t)s->height
-                    + (size_t)(dcy + r) * (size_t)s->stride + dcx;
+        size_t doff = s->uv_off + (size_t)(dcy + r) * (size_t)s->stride + dcx;
         if (soff + cw > b->size) return VA_STATUS_ERROR_INVALID_PARAMETER;
         memcpy(s->mem + doff, src + soff, cw);
     }
@@ -2971,13 +3213,13 @@ static VAStatus vpp_end_picture(VADriverContextP ctx, struct tva_va_driver *d,
      * and region does not cover the whole target surface). */
     if (((c->vpp_bg_color >> 24) & 0xffu) != 0 &&
         (dx != 0 || dy != 0 || dw != dst->width || dh != dst->height)) {
-        vpp_fill_nv12(dst->mem, dst->mem + (size_t)dst->stride * (size_t)dst->height,
+        vpp_fill_nv12(dst->mem, dst->mem + dst->uv_off,
                       dst->stride, dst->width, dst->height, c->vpp_bg_color);
     }
 
-    nv12_scale_rect(sy_base, sy_base + (size_t)src->stride * (size_t)src->height,
+    nv12_scale_rect(sy_base, sy_base + src->uv_off,
                     src->stride, sx, sy, sw, sh,
-                    dst->mem, dst->mem + (size_t)dst->stride * (size_t)dst->height,
+                    dst->mem, dst->mem + dst->uv_off,
                     dst->stride, dx, dy, dw, dh, nearest);
 
     free(src_copy);
@@ -3559,14 +3801,59 @@ static VAStatus tva_ExportSurfaceHandle(VADriverContextP ctx, VASurfaceID sid,
                                         uint32_t mem_type, uint32_t flags,
                                         void *descriptor)
 {
-    (void)mem_type; (void)flags;
     struct tva_va_driver *d = D(ctx);
-    if (!surf_get(d, sid)) return VA_STATUS_ERROR_INVALID_SURFACE;
+    struct tva_va_surface *s = surf_get(d, sid);
+    if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
     if (!descriptor) return VA_STATUS_ERROR_INVALID_PARAMETER;
-    /* Surfaces are backed by process memory (malloc); DRM_PRIME / DRM_PRIME_2
-     * dma-buf export requires native-side dma-buf/AHardwareBuffer allocation
-     * and fd transfer (Phase 2), so report UNSUPPORTED_MEMORY_TYPE. */
-    return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+    if (mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
+        return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+    if ((flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) &&
+        (flags & VA_EXPORT_SURFACE_COMPOSED_LAYERS))
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    if (!surf_ensure_dmabuf(d, s, sid))
+        return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+
+    int fd = fcntl(s->dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0)
+        return VA_STATUS_ERROR_ALLOCATION_FAILED;
+
+    VADRMPRIMESurfaceDescriptor *desc =
+        (VADRMPRIMESurfaceDescriptor *)descriptor;
+    memset(desc, 0, sizeof(*desc));
+    desc->fourcc = VA_FOURCC_NV12;
+    desc->width  = (uint32_t)s->width;
+    desc->height = (uint32_t)s->height;
+    desc->num_objects = 1;
+    desc->objects[0].fd = fd;
+    desc->objects[0].size = s->dmabuf_size;
+    desc->objects[0].drm_format_modifier = 0;      /* linear */
+
+    if (flags & VA_EXPORT_SURFACE_COMPOSED_LAYERS) {
+        desc->num_layers = 1;
+        desc->layers[0].drm_format = TVA_DRM_FORMAT_NV12;
+        desc->layers[0].num_planes = 2;
+        desc->layers[0].object_index[0] = 0;
+        desc->layers[0].object_index[1] = 0;
+        desc->layers[0].offset[0] = 0;
+        desc->layers[0].offset[1] = (uint32_t)s->uv_off;
+        desc->layers[0].pitch[0] = (uint32_t)s->stride;
+        desc->layers[0].pitch[1] = (uint32_t)s->stride;
+    } else {
+        desc->num_layers = 2;
+        desc->layers[0].drm_format = TVA_DRM_FORMAT_R8;
+        desc->layers[0].num_planes = 1;
+        desc->layers[0].object_index[0] = 0;
+        desc->layers[0].offset[0] = 0;
+        desc->layers[0].pitch[0] = (uint32_t)s->stride;
+        desc->layers[1].drm_format = TVA_DRM_FORMAT_GR88;
+        desc->layers[1].num_planes = 1;
+        desc->layers[1].object_index[0] = 0;
+        desc->layers[1].offset[0] = (uint32_t)s->uv_off;
+        desc->layers[1].pitch[0] = (uint32_t)s->stride;
+    }
+    DBG("ExportSurfaceHandle surface=%u fd=%d %ux%u stride=%d uv_off=%zu layers=%u",
+        sid, fd, s->width, s->height, s->stride, s->uv_off, desc->num_layers);
+    return VA_STATUS_SUCCESS;
 }
 
 static VAStatus tva_GetSurfaceAttributes(VADriverContextP ctx, VAConfigID config,
@@ -3684,9 +3971,9 @@ static VAStatus tva_LockSurface(VADriverContextP ctx, VASurfaceID sid,
     if (chroma_v_stride) *chroma_v_stride = (unsigned int)s->stride;
     if (luma_offset) *luma_offset = 0;
     if (chroma_u_offset)
-        *chroma_u_offset = (unsigned int)((size_t)s->stride * (size_t)s->height);
+        *chroma_u_offset = (unsigned int)s->uv_off;
     if (chroma_v_offset)
-        *chroma_v_offset = (unsigned int)((size_t)s->stride * (size_t)s->height);
+        *chroma_v_offset = (unsigned int)s->uv_off;
     if (buffer_name) *buffer_name = sid;
     if (buffer) *buffer = s->mem;
     s->lock_count++;
@@ -3787,10 +4074,9 @@ static void nv12_copy_surface(const struct tva_va_surface *dst,
         memcpy(dst->mem + (size_t)y * (size_t)dst->stride,
                src->mem + (size_t)y * (size_t)src->stride, (size_t)src->width);
     for (int y = 0; y < src->height / 2; y++)
-        memcpy(dst->mem + (size_t)src->stride * (size_t)src->height
-                        + (size_t)y * (size_t)dst->stride,
-               src->mem + (size_t)src->stride * (size_t)src->height
-                        + (size_t)y * (size_t)src->stride, (size_t)src->width);
+        memcpy(dst->mem + dst->uv_off + (size_t)y * (size_t)dst->stride,
+               src->mem + src->uv_off + (size_t)y * (size_t)src->stride,
+               (size_t)src->width);
 }
 
 static VAStatus tva_Copy(VADriverContextP ctx, VACopyObject *dst,
@@ -3891,7 +4177,7 @@ static VAStatus tva_PutSurface(VADriverContextP ctx, VASurfaceID sid,
     size_t tmp_bytes = (size_t)dw * (size_t)dh * 3 / 2;
     uint8_t *tmp = malloc(tmp_bytes);
     if (!tmp) return VA_STATUS_ERROR_ALLOCATION_FAILED;
-    nv12_scale_rect(s->mem, s->mem + (size_t)s->stride * (size_t)s->height,
+    nv12_scale_rect(s->mem, s->mem + s->uv_off,
                     s->stride, srcx, srcy, sw, sh,
                     tmp, tmp + (size_t)dw * (size_t)dh, dw,
                     0, 0, dw, dh, 0);

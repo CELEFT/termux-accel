@@ -26,12 +26,13 @@ OBJ     := $(BUILD)/obj
 SRC     := src
 SCRIPTS := scripts
 
-LIBOBJS := $(OBJ)/tva.o $(OBJ)/accel.o $(OBJ)/accel_umm.o $(OBJ)/accel_cfg.o
+LIBOBJS := $(OBJ)/tva.o $(OBJ)/accel.o $(OBJ)/accel_umm.o $(OBJ)/accel_cfg.o \
+           $(OBJ)/accel_dmabuf.o
 BINS    := $(BUILD)/acceld $(BUILD)/accel-probe $(BUILD)/accel-client
 
 ifeq ($(HAVE_MEDIANDK),1)
-CFLAGS  += -DHAVE_MEDIANDK
-LDFLAGS += -lmediandk
+CFLAGS  += -DHAVE_MEDIANDK -DHAVE_AHB
+LDFLAGS += -lmediandk -landroid
 LIBOBJS += $(OBJ)/backend_mediacodec.o $(OBJ)/backend_mediacodec_enc.o
 endif
 
@@ -47,6 +48,9 @@ $(BUILD):
 
 $(OBJ)/%.o: $(SRC)/%.c include/tva.h include/accel.h | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OBJ)/accel_dmabuf.o: $(SRC)/accel_dmabuf.h
+$(OBJ)/acceld.o: $(SRC)/accel_dmabuf.h
 
 $(BUILD)/acceld: $(OBJ)/acceld.o $(LIBOBJS) | $(BUILD)
 	$(CC) $^ -o $@ $(LDFLAGS)

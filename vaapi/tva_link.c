@@ -271,6 +271,101 @@ int tva_va_link_submit(struct tva_va_link *l, const void *data, size_t len,
     return tva_va_link_submit_iov(l, 0, data, len, NULL, 0, seq_out);
 }
 
+static int write_full(int fd, const void *b, size_t len)
+{
+    const uint8_t *p = b;
+    while (len) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return -1;
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+int tva_va_link_alloc_dmabufs(struct tva_va_link *l, uint32_t width,
+                              uint32_t height, uint32_t count,
+                              struct tva_ctl_alloc_resp *resp,
+                              int *fds_out)
+{
+    if (!l || l->fd < 0 || !l->ch || !resp || !fds_out ||
+        count == 0 || count > TVA_CTL_MAX_FDS)
+        return -1;
+    if (!(l->caps & ACCEL_CAP_DMABUF))
+        return -2;
+
+    struct tva_ctl_alloc_req req;
+    memset(&req, 0, sizeof(req));
+    req.magic  = TVA_CTL_MAGIC;
+    req.op     = TVA_CTL_OP_ALLOC;
+    req.width  = width;
+    req.height = height;
+    req.fourcc = 0x3231564eu;          /* DRM_FORMAT_NV12 */
+    req.count  = count;
+    if (write_full(l->fd, &req, sizeof(req)) < 0) {
+        snprintf(l->why, sizeof(l->why), "dmabuf request: %s", strerror(errno));
+        return -1;
+    }
+
+    struct tva_ctl_alloc_resp r;
+    memset(&r, 0, sizeof(r));
+    struct iovec io;
+    io.iov_base = &r;
+    io.iov_len  = sizeof(r);
+    char cbuf[CMSG_SPACE(sizeof(int) * TVA_CTL_MAX_FDS)];
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &io;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+
+    ssize_t n;
+    do {
+        n = recvmsg(l->fd, &msg, MSG_CMSG_CLOEXEC);
+    } while (n < 0 && errno == EINTR);
+
+    int got = 0;
+    int fds[TVA_CTL_MAX_FDS];
+    for (uint32_t i = 0; i < TVA_CTL_MAX_FDS; i++)
+        fds[i] = -1;
+    if (n > 0) {
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c;
+             c = CMSG_NXTHDR(&msg, c)) {
+            if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
+                c->cmsg_len < CMSG_LEN(0))
+                continue;
+            size_t bytes = (size_t)c->cmsg_len - CMSG_LEN(0);
+            size_t cnt = bytes / sizeof(int);
+            const int *p = (const int *)CMSG_DATA(c);
+            for (size_t i = 0; i < cnt && got < (int)TVA_CTL_MAX_FDS; i++)
+                fds[got++] = p[i];
+        }
+    }
+
+    if (n != (ssize_t)sizeof(r) || r.magic != TVA_CTL_MAGIC ||
+        r.status != 0 || r.count != count || got < (int)count) {
+        for (int i = 0; i < got; i++)
+            if (fds[i] >= 0)
+                close(fds[i]);
+        snprintf(l->why, sizeof(l->why),
+                 "dmabuf reply invalid (n=%zd mag=%08x st=%u cnt=%u got=%d)",
+                 n, r.magic, r.status, r.count, got);
+        return -1;
+    }
+
+    *resp = r;
+    for (uint32_t i = 0; i < count; i++)
+        fds_out[i] = fds[i];
+    for (int i = (int)count; i < got; i++)
+        if (fds[i] >= 0)
+            close(fds[i]);
+    return 0;
+}
+
 int tva_va_link_recv(struct tva_va_link *l, void *buf, size_t cap,
                      size_t *len, uint64_t *seq, uint32_t timeout_ms)
 {

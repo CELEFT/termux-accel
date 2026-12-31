@@ -118,4 +118,14 @@ int tva_va_link_submit_iov(struct tva_va_link *l, uint32_t kind,
 int tva_va_link_recv(struct tva_va_link *l, void *buf, size_t cap,
                      size_t *len, uint64_t *seq, uint32_t timeout_ms);
 
+/* Ask the daemon for `count` (1..TVA_CTL_MAX_FDS) dma-buf-backed NV12
+ * surfaces of width x height over the session socket.  Requires the daemon
+ * to have advertised ACCEL_CAP_DMABUF.  On success fills *resp and fds_out
+ * (caller owns/closes the fds).  Returns 0 on success, -2 when the capability
+ * is absent (old daemon), -1 on any failure. */
+int tva_va_link_alloc_dmabufs(struct tva_va_link *l, uint32_t width,
+                              uint32_t height, uint32_t count,
+                              struct tva_ctl_alloc_resp *resp,
+                              int *fds_out);
+
 #endif /* TVA_VA_H */

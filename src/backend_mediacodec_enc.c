@@ -238,21 +238,24 @@ static int menc_feed(struct menc_ctx *c, const struct accel_enc_frame *fh,
      * padding over as pixels produces a picture that is subtly skewed and
      * perfectly plausible. */
     const uint32_t sw = fh->width, sh = fh->height, ss = fh->stride;
-    if (ss == sw) {
+    const size_t tight_uv = (size_t)ss * sh;
+    const size_t uv_off = fh->uv_offset ? (size_t)fh->uv_offset : tight_uv;
+    if (uv_off < tight_uv || uv_off + (size_t)ss * (sh / 2) > len) {
+        snprintf(c->why, sizeof(c->why),
+                 "frame short: len=%zu uv_off=%zu stride=%u h=%u",
+                 len, uv_off, ss, sh);
+        return -1;
+    }
+    if (ss == sw && uv_off == tight_uv) {
         if (len < tight) {
             snprintf(c->why, sizeof(c->why), "frame short: %zu < %zu", len, tight);
             return -1;
         }
         memcpy(dst, pixels, tight);
     } else {
-        if (len < (size_t)ss * sh) {
-            snprintf(c->why, sizeof(c->why), "frame short: %zu < %zu",
-                     len, (size_t)ss * sh);
-            return -1;
-        }
         for (uint32_t y = 0; y < sh; y++)
             memcpy(dst + (size_t)y * sw, pixels + (size_t)y * ss, sw);
-        const uint8_t *suv = pixels + (size_t)ss * sh;
+        const uint8_t *suv = pixels + uv_off;
         uint8_t *duv = dst + (size_t)sw * sh;
         for (uint32_t y = 0; y < sh / 2; y++)
             memcpy(duv + (size_t)y * sw, suv + (size_t)y * ss, sw);

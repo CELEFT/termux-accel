@@ -43,6 +43,7 @@
 #endif
 #include "accel.h"
 #include "accel_cfg.h"
+#include "accel_dmabuf.h"
 #include "tva.h"
 
 #include <errno.h>
@@ -218,6 +219,8 @@ typedef struct {
     int         synthetic_limit;
     const accel_backend_ops_t *ops;
     void       *ctx;
+    uint8_t     ctl_buf[sizeof(struct tva_ctl_alloc_req)];
+    size_t      ctl_have;
     int         have_uplink;
     volatile sig_atomic_t stop;
 } session_t;
@@ -389,6 +392,95 @@ static int pump_synthetic(session_t *s)
     return 1;
 }
 
+/* --------------------------------------------------- control-plane requests
+ *
+ * A client that negotiated ACCEL_CAP_DMABUF may ask for dma-buf-backed
+ * surfaces over the same session socket after the handshake.  The request is
+ * a fixed 32-byte struct; the reply carries the response struct and the fds
+ * in one SCM_RIGHTS message.  This is setup-time only, never hot path. */
+static int ctl_handle_req(session_t *s, const struct tva_ctl_alloc_req *req)
+{
+    struct tva_ctl_alloc_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.magic = TVA_CTL_MAGIC;
+    resp.status = 1;
+    int fds[TVA_CTL_MAX_FDS];
+    uint32_t n = 0;
+
+    if (req->magic != TVA_CTL_MAGIC || req->op != TVA_CTL_OP_ALLOC ||
+        req->count == 0 || req->count > TVA_CTL_MAX_FDS ||
+        req->fourcc != 0x3231564eu || req->width < 2 || req->height < 2 ||
+        (req->width & 1u) || (req->height & 1u) ||
+        !accel_dmabuf_available())
+        goto reply;
+
+    for (; n < req->count; n++) {
+        struct tva_ctl_alloc_resp one;
+        int fd = -1;
+        int rc = accel_dmabuf_alloc(req->width, req->height, req->fourcc,
+                                    &one, &fd);
+        if (rc < 0 || fd < 0) {
+            dlog(0, "[%d] dmabuf alloc %ux%u failed: %s", s->id,
+                 req->width, req->height, rc < 0 ? strerror(-rc) : "no fd");
+            if (fd >= 0)
+                close(fd);
+            for (uint32_t i = 0; i < n; i++)
+                close(fds[i]);
+            n = 0;
+            goto reply;
+        }
+        if (n == 0) {
+            resp.stride    = one.stride;
+            resp.uv_offset = one.uv_offset;
+            resp.size      = one.size;
+            resp.alloc_h   = one.alloc_h;
+        }
+        fds[n] = fd;
+    }
+    resp.status = 0;
+    resp.count = n;
+
+reply:
+    if (accel_dmabuf_send_resp(s->fd, &resp, fds, n) < 0) {
+        for (uint32_t i = 0; i < n; i++)
+            close(fds[i]);
+        return -1;
+    }
+    for (uint32_t i = 0; i < n; i++)
+        close(fds[i]);
+    if (resp.status == 0)
+        dlog(1, "[%d] dmabuf alloc %ux%u x%u -> stride=%u uv=%u size=%u",
+             s->id, req->width, req->height, n, resp.stride, resp.uv_offset,
+             resp.size);
+    return 0;
+}
+
+static int ctl_service(session_t *s)
+{
+    for (;;) {
+        if (s->ctl_have >= sizeof(struct tva_ctl_alloc_req)) {
+            struct tva_ctl_alloc_req req;
+            memcpy(&req, s->ctl_buf, sizeof(req));
+            s->ctl_have = 0;
+            if (ctl_handle_req(s, &req) < 0)
+                return -1;
+            continue;                   /* another request may be queued */
+        }
+        size_t want = sizeof(struct tva_ctl_alloc_req) - s->ctl_have;
+        ssize_t r = recv(s->fd, s->ctl_buf + s->ctl_have, want, MSG_DONTWAIT);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                return 0;
+            return -1;
+        }
+        if (r == 0)
+            return 0;                   /* EOF; the main loop notices */
+        s->ctl_have += (size_t)r;
+    }
+}
+
 static void *session_thread(void *arg)
 {
     session_t *s = arg;
@@ -503,6 +595,8 @@ static void *session_thread(void *arg)
     accel_reply_fill(&reply, ACCEL_ST_OK, ver, s->ops,
                      cfg.nslots, cfg.slot_size,
                      cfg.up_nslots, cfg.up_slot_size, hello.v1.token);
+    if (accel_dmabuf_available())
+        reply.caps |= ACCEL_CAP_DMABUF;
     if (send_all(s->fd, &reply, sizeof(reply)) < 0)
         goto out;
     if (reply.backend_len &&
@@ -541,6 +635,9 @@ static void *session_thread(void *arg)
     int idle_ms = 0;
     while (g_running && !s->stop) {
         int did = 0;
+
+        if (ctl_service(s) < 0)
+            break;
 
         /* Test flag: end the session once this many results exist.  Checked
          * here rather than inside a pump, because results now arrive from
@@ -592,6 +689,12 @@ static void *session_thread(void *arg)
          * appear (downlink), whichever this session actually uses. */
         int ring = s->have_uplink ? TVA_RING_UP : TVA_RING_DOWN;
         tva_wait(s->ch, ring, 50);
+
+        /* A dma-buf control request arrives on the socket, not the ring, so
+         * service it right after the wait as well: this bounds its latency
+         * to one 50 ms poll period without putting it on the hot path. */
+        if (ctl_service(s) < 0)
+            break;
 
         if (peer_closed(s->fd)) {
             dlog(2, "[%d] peer closed (normal end of session)", s->id);

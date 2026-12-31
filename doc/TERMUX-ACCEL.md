@@ -15,6 +15,13 @@
 > L0/L1）；`override=0` 且 l0=0 的流仍按红线 fail-closed。驱动已实现最小 VPP（`scale_vaapi`）
 > 与本地 surface/copy/lock/sync/PutSurface，`check-coverage` 达 `69 PASS, 0 FAIL, 0 UNIMPL,
 > 2 UNSUPP`（MF 按 `va.h` 规范返回 `UNIMPLEMENTED`）。本文第 8 章及以后的历史轮次文字保留原貌。
+> **2026-12-31 Phase 2 更新**：`vaExportSurfaceHandle(DRM_PRIME_2)` 已返回真实 dma-buf fd
+> （原生 daemon 以 `AHardwareBuffer` 分配并经会话 socket `SCM_RIGHTS` 下发，能力位
+> `ACCEL_CAP_DMABUF`；surface 升级为 dma-buf 后备，UV 偏移显式化 `uv_off`）。
+> `check-export` 28 PASS / 0 FAIL；有 daemon 时 `check-coverage` 70 PASS / 0 FAIL /
+> 0 UNIMPL / 1 UNSUPP（仅 `vaAcquireBufferHandle`）；dma-buf 路径下纯解码 H.264/VP9 与软解
+> 逐像素 MAD=0.0000。真实 Chrome 播放、fence 与端到端真零拷贝仍未做，详见
+> `doc/DMABUF-EXPORT-DESIGN.md` 与 `HANDOFF.md`。
 
 ## 目录
 

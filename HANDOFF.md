@@ -1,6 +1,6 @@
 # termux-accel 交接说明
 
-> 重写于 2026-12-30 · 2026-12-31 更新 VA-API Phase 1/3 实测状态 · 分支 `debug/ffmpeg-syncsurface-stall`
+> 重写于 2026-12-30 · 2026-12-31 更新 VA-API Phase 1/2/3 实测状态 · 分支 `debug/ffmpeg-syncsurface-stall`
 > 旧版 HANDOFF（2026-09-30，协议 v2 刚完成时）的状态描述已全部过期，已由本文件取代。
 > 完整历史与诊断过程见 `doc/TERMUX-ACCEL.md`；使用者操作手册见 `使用文档.md`。
 
@@ -8,9 +8,10 @@
 
 ## 0. 一句话状态
 
-**解码（5 种编码）与编码（H.264）都已在真机跑通并实测；唯一实质阻塞是
-dma-buf / DRM PRIME 导出——它让 Chrome 选得中 `VaapiVideoDecoder` 却无法真正
-硬解播放，也让零拷贝渲染管线无法开始。**
+**解码（5 种编码）与编码（H.264）都已在真机跑通并实测；Phase 2 的 dma-buf / DRM PRIME
+导出 MVP 已完成并实测（`vaExportSurfaceHandle` 返回真实 dma-buf fd，VPP/解码输出可经
+独立 mmap 逐字节读回）。当前待办是真实 Chrome 播放复测、fence/sync_file 与端到端真零拷贝
+（MediaCodec 仍是 ByteBuffer 输出 → memfd 环 → 驱动拷入 dma-buf 后备 surface）。**
 
 ---
 
@@ -57,9 +58,20 @@ export LIBVA_DRIVERS_PATH=$PWD/vaapi LIBVA_DRIVER_NAME=tva DISPLAY=:0 TVA_VA_SLO
 | VP8 / VP9 | 无 | 90 / 90 |
 
 **2026-12-31 其它实测补充**：
-- `make -C vaapi check-coverage`（无需 daemon）：`69 PASS, 0 FAIL, 0 UNIMPL, 2 UNSUPP`
-  （非 MF 入口不再返回 `UNIMPLEMENTED`；MF 按 `va.h` 规范保留 `UNIMPLEMENTED` 并验证通过；
-  2 个 `UNSUPP` 是 `ExportSurfaceHandle`/`AcquireBufferHandle` 的 `UNSUPPORTED_MEMORY_TYPE`）。
+- `make -C vaapi check-coverage`：无需 daemon 时 `69 PASS, 0 FAIL, 0 UNIMPL, 2 UNSUPP`
+  （`ExportSurfaceHandle`/`AcquireBufferHandle` 返回 `UNSUPPORTED_MEMORY_TYPE`）；
+  接支持 `ACCEL_CAP_DMABUF` 的 daemon 后 **`70 PASS, 0 FAIL, 0 UNIMPL, 1 UNSUPP`**
+  （仅剩 `AcquireBufferHandle`）。非 MF 入口不再返回 `UNIMPLEMENTED`；MF 按 `va.h` 规范保留
+  `UNIMPLEMENTED` 并验证通过。
+- **Phase 2 dma-buf 导出 MVP（2026-12-31）**：`make -C vaapi check-export`（1300×730
+  非 64 对齐高度）**28 PASS, 0 FAIL**；`TVA_VA_DMABUF=0` 时 **1 PASS, 0 FAIL**
+  （返回 `UNSUPPORTED_MEMORY_TYPE`）。验证了 `/dmabuf:*` fd、`FD_CLOEXEC`、fstat 大小、
+  `LockSurface` 布局一致、VPP 输出经导出 fd 独立 mmap 逐字节一致、SEPARATE/COMPOSED
+  及负向错误码。dma-buf 路径下 720p `uv_off=stride*768`（不再是 `stride*720`）：
+  纯解码 H.264/VP9 90 帧与软解整帧 `MAD=0.0000`；硬解→`scale_vaapi=640:360`→`hwdownload`
+  90 帧 luma mean MAD 0.4535；串行 ffmpeg 矩阵 90/30/30/30/60/90/90 全符合；
+  smoke 11 路解码与编码 10/10、mpv `vaapi-copy` 复跑通过。设计/实测见
+  `doc/DMABUF-EXPORT-DESIGN.md`。
 - 最小 VPP（`VAProfileNone`/`VAEntrypointVideoProc`、NV12 缩放/裁剪/背景填充）像素级验证通过：
   纯 VPP `scale_vaapi=640:360` 30/30 帧（MAD 0.46–0.48）；H.264 硬解→VPP→下载 90/90 帧
   （mean MAD 0.453）。纯解码下载（`hwdownload`，`-hwaccel_output_format vaapi`）H.264 与 VP9
@@ -75,10 +87,12 @@ AV1 输入不要再强制 `-f av1`，按 `使用文档.md` §7.2 的命令直接
 - `scripts/chrome-tva.sh` + `tools/drm_shim_tva.c` 已能让 Chrome 加载 tva 驱动并
   选中 `VaapiVideoDecoder`（about:gpu 列出 9 个 profile）。
 - `vaQueryConfigAttributes` 已返回 `VAConfigAttribRTFormat`（Chrome 否则丢弃全部 profile）。
-- **播放仍然回退软解**：`VaapiVideoDecoder::CreateFrame()` 调用
-  `vaExportSurfaceHandle`，`tva_ExportSurfaceHandle` 目前返回
-  `VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE`（不再返回 `UNIMPLEMENTED`，但没有真实 dma-buf fd
-  同样无法创建 NativePixmap）。接入真实 dma-buf fd 导出仍是下一步 P0（Phase 2）。
+- **导出已就绪，但 Chrome 实播未复测**：`vaExportSurfaceHandle(DRM_PRIME_2)` 现返回
+  真实 dma-buf fd（原生 daemon 经 AHardwareBuffer 分配、`SCM_RIGHTS` 下发；无 daemon 或
+  `TVA_VA_DMABUF=0` 时仍返回 `UNSUPPORTED_MEMORY_TYPE`）。已用 `check-export`、ffmpeg
+  `hwdownload` 与 mpv 验证导出 fd 可读回正确画面；**尚未**跑真实 `scripts/chrome-tva.sh`
+  确认 `VaapiVideoDecoder::CreateFrame()`/NativePixmap 接受该线性 NV12 dma-buf，也尚未补
+  fence 与真零拷贝。下一步 P0 见 §3。
 
 ---
 
@@ -113,40 +127,43 @@ AV1 输入不要再强制 `-f av1`，按 `使用文档.md` §7.2 的命令直接
 
 ## 3. 还没做的事（按优先级）
 
-### P0 —— dma-buf / DRM PRIME 导出（唯一实质阻塞）
+### P0 —— Phase 2 剩余：Chrome 实播验证 / fence / 真零拷贝
 
-> 实验性脚手架已就位（2026-12-30）：`include/tva.h` 的 `tva_hw_frame_desc_t`、
-> `include/accel.h` 的 `accel_mk_ops_t` 与 UMM API、`src/accel_umm.c` 的 UBO
-> 注册表/引用计数/断连回收、`acceld --umm-stats`、`tests/accel_umm_test.c`
-> （`make test-umm`）。详细边界见 `doc/MICROKERNEL-EXPERIMENT.md`。
-> 尚未完成的是 fd 线上传输与 VDEC→AHardwareBuffer 的真实对接。
+> **已完成（2026-12-31）**：D1 原生侧 AHB 探测与分配（`AHardwareBuffer_allocate` +
+> `lockPlanes` + `sendHandleToUnixSocket`）、D2 fd 下发 ABI（握手后会话 socket 上的
+> 32 字节控制请求 + `SCM_RIGHTS`，`ACCEL_CAP_DMABUF` 能力位，hello/reply/handoff 布局
+> 不变）、D3 `vaExportSurfaceHandle(DRM_PRIME_2)`（真实 dma-buf fd、SEPARATE/COMPOSED、
+> 错误码）、D4 验收口径“导出 fd 独立 mmap 读回正确画面”（`check-export` 28/0）。
+> 实现见 `src/accel_dmabuf.c`、`vaapi/tva_link.c`、`vaapi/tva_va.c`，
+> 设计与实测见 `doc/DMABUF-EXPORT-DESIGN.md`。
 
-依赖顺序（详细见 `doc/VIDEOPIPE-DESIGN.md`）：
+剩余（按顺序）：
 
-1. **D1 原生侧 AHB 探测**：`tools/ahbprobe.c` 已有并在 `build-ndk/ahbprobe` 编好，
-   但**从未在原生侧跑过一次**。在 Termux 原生侧执行，确认
-   `allocate → lock/unlock → sendHandleToUnixSocket → 收 fd → mmap` 成立。
-2. **D2 fd 下发 ABI**：现有握手只传 memfd/eventfd 三个 fd。需拍板：扩 ABI
-   （注意版本协商纪律，见 `include/accel.h` 的 `_Static_assert` 约束）还是另开
-   socket。`dma_heap/*` 在容器内写打开被 SELinux 拒绝，所以只能由原生侧代分配。
-3. **D3 驱动导出**：实现 `tva_ExportSurfaceHandle`（`vaapi/tva_va.c`），
-   对 `VA_EXPORT_SURFACE_READ_ONLY` + `DRM_PRIME_2` 返回符合 libva 结构的
-   `VADRMPRIMESurfaceDescriptor`（fd、fourcc、stride、offset、size）。
-4. **D4 应用 import 验证**：mpv / ffmpeg `hwdownload` / Chrome 能读到非零画面。
-5. 前提挑战：MediaCodec 当前是 ByteBuffer 输出 + daemon 写 memfd 环；
-   真正零拷贝还需要输出改接 Surface/ImageReader。先决定 D4 的验收范围（"可导出 fd"
-   还是"真零拷贝"）。
+1. **Chrome 端到端播放验证**：在 Termux 原生侧重启带 AHB 的 daemon 后，用
+   `scripts/chrome-tva.sh` 实播，确认 `VaapiVideoDecoder::CreateFrame()` 与 NativePixmap
+   接受该线性 NV12 dma-buf（modifier=0、单 object、Y/UV 各自 offset/stride）。
+   判据：about:gpu 仍选中 `VaapiVideoDecoder`，播放时驱动日志出现解码/导出、画面非绿/非黑。
+2. **fence / 跨引擎同步**：当前 fence=0，依赖 `vaSyncSurface` 返回前 CPU 已把像素写入
+   dma-buf 后备；若未来 MediaCodec/GPU 直接写 AHB，必须补 sync_file/显式同步。
+3. **真零拷贝（独立大改）**：MediaCodec 输出仍是 ByteBuffer → daemon 写 memfd 环 →
+   驱动拷入 dma-buf 后备 surface。改接 Surface/ImageReader 并让 UMM/UBO 直接持有 AHB
+   fd 是后续阶段；先用实测确认 4K60 瓶颈再决定。
+4. **`vaAcquireBufferHandle` / `vaReleaseBufferHandle`**：VABuffer 的 dma-buf 句柄尚未
+   实现，继续按规范返回 `UNSUPPORTED_MEMORY_TYPE` / `INVALID_BUFFER`，按需补。
+
+原有 UMM 脚手架（`tva_hw_frame_desc_t`、`accel_mk_ops_t`、`src/accel_umm.c`、
+`acceld --umm-stats`、`make test-umm`）保持不变，真零拷贝阶段再与 UBO 对接。
 
 ### P1 —— 正确性与覆盖边界
 
 | 项 | 现状 |
 |---|---|
-| fence | `fence` 字段恒 0 占位；零拷贝后必须补，否则可能读到半帧 |
+| fence | `fence` 字段恒 0 占位；当前导出依赖 CPU 同步完成，真零拷贝/GPU 直写前必须补，否则可能读到半帧 |
 | 参数集/码流边界 | AV1：每 TU 恰显示一帧、不支持 hidden-only TU、一次 context 只解析一次 IVF；HEVC：tiles / SPS 级 RPS 表等合成器表达不了的流退回原始 PS 透传；VP8 的 ffmpeg 路径依赖重建帧前缀；不支持 4K 以上 |
 | AV1 合成器 | `tva_av1_obu.c` / `tva_av1_frame.c` 已独立测试但未接入驱动（VA-API 不提供 `refresh_frame_flags` / `RefOrderHint` 等字段） |
 | slice header parser | **已实现并接入驱动**：提供 `pps_id` 与 `override=1` 时的精确 L0/L1；`override=0` 且 VA l0=0 的 PPS 默认 L0 在 VA-API 下结构性不可得，仍 fail-closed |
 | H.264/HEVC/AV1 无 env ffmpeg | H.264 默认自动恢复参数集（in-band SPS/PPS 直通）；`override=0` L0=0 未知、HEVC extras、AV1 序列字段仍按红线 fail-closed（见 `doc/VAAPI-FULL-AND-VKVIDEO-DESIGN.md` Phase 1） |
-| VPP / 驱动 API 覆盖 | 最小 VPP（NV12 缩放/裁剪/背景填充）与本地 surface/copy/lock/sync/PutSurface 已实现；非 MF 入口 0 个 `UNIMPLEMENTED`；VPP 附加滤镜与 dma-buf 导出未实现 |
+| VPP / 驱动 API 覆盖 | 最小 VPP（NV12 缩放/裁剪/背景填充）与本地 surface/copy/lock/sync/PutSurface 已实现；非 MF 入口 0 个 `UNIMPLEMENTED`；`vaExportSurfaceHandle(DRM_PRIME_2)` 已返回真实 dma-buf fd（见 P0/Phase 2）；剩余 VPP 附加滤镜、非 NV12 格式、`vaAcquireBufferHandle`、fence |
 
 ### P2 —— 性能（先测再优化）
 
@@ -168,6 +185,7 @@ termux-accel/
 ├── include/accel.h          后端抽象 / wire ABI / 版本协商
 ├── src/                       daemon、后端、客户端库、探针
 │   ├── acceld.c
+│   ├── accel_dmabuf.c / accel_dmabuf.h  原生侧 AHardwareBuffer→dma-buf fd 分配
 │   ├── backend_mediacodec.c      vdec.mediacodec
 │   ├── backend_mediacodec_enc.c  venc.mediacodec
 │   ├── tva.c / accel.c / probe.c / client.c
@@ -178,7 +196,9 @@ termux-accel/
 │   ├── tva_av1_obu.c / tva_av1_frame.c / tva_av1_stream.c
 │   ├── tva_vp8_frame.c
 │   ├── tva_va_smoke.c / tva_va_enc_smoke.c / tva_va_conflict_test.c
-│   └── Makefile               all / smoke / check-vaapi / test-slice-conflict
+│   ├── tva_va_coverage.c        VA-API 入口覆盖/本地 VPP 检查
+│   ├── tva_va_export_test.c     dma-buf 导出设备测试 (check-export)
+│   └── Makefile               all / smoke / check-vaapi / check-coverage / check-export
 ├── tools/                     mcprobe.c / ahbprobe.c / drm_shim_tva.c
 ├── scripts/                   build-ndk.sh / gen-test-streams.sh / bench-vaapi.sh /
 │                               chrome-tva.sh / extract-ps.py / harness.sh /

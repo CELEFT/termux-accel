@@ -215,6 +215,47 @@ int tva_wait(tva_channel *ch, int ring, uint32_t timeout_ms);
 uint64_t tva_now_ns(void);
 void     tva_sleep_ns(uint64_t ns);
 
+/* ---- per-session control-plane dma-buf allocation ---------------------
+ *
+ * After the handshake, the same Unix socket stays open for the lifetime of
+ * the session.  A client that sees ACCEL_CAP_DMABUF in the reply may send
+ * this fixed-size request; the daemon answers with the response struct and
+ * `count` dma-buf fds attached via SCM_RIGHTS in the same message.
+ *
+ * The hello/reply/handoff layouts are deliberately untouched: an old daemon
+ * does not advertise the capability and a new driver never sends the request
+ * to it; an old driver simply never sends anything.
+ */
+#define TVA_CTL_MAGIC      0x54444354u   /* 'T','D','C','T' */
+#define TVA_CTL_OP_ALLOC   1u
+#define TVA_CTL_MAX_FDS    16u
+
+struct tva_ctl_alloc_req {
+    uint32_t magic;         /* TVA_CTL_MAGIC */
+    uint32_t op;            /* TVA_CTL_OP_ALLOC */
+    uint32_t width;         /* visible width, even */
+    uint32_t height;        /* visible height, even */
+    uint32_t fourcc;        /* DRM_FORMAT_NV12 == VA_FOURCC_NV12 */
+    uint32_t count;         /* 1..TVA_CTL_MAX_FDS */
+    uint32_t _rsvd[2];
+};
+
+struct tva_ctl_alloc_resp {
+    uint32_t magic;         /* TVA_CTL_MAGIC */
+    uint32_t status;        /* 0 = ok, else failure */
+    uint32_t count;         /* number of fds attached to this message */
+    uint32_t stride;        /* luma row stride in bytes */
+    uint32_t uv_offset;     /* byte offset of the interleaved UV plane */
+    uint32_t size;          /* total dma-buf size from fstat */
+    uint32_t alloc_h;       /* allocated (possibly aligned) height */
+    uint32_t _rsvd;
+};
+
+_Static_assert(sizeof(struct tva_ctl_alloc_req) == 32,
+               "tva_ctl_alloc_req must stay 32 bytes");
+_Static_assert(sizeof(struct tva_ctl_alloc_resp) == 32,
+               "tva_ctl_alloc_resp must stay 32 bytes");
+
 /* ---- fd handoff over a Unix socket ------------------------------------ */
 #define TVA_HANDOFF_FDS 3      /* memfd, eventfd(down), eventfd(up) */
 
