@@ -264,9 +264,122 @@ static void test_mk_ops(void)
           "cleanup dispatched with client id");
 }
 
+
+/*
+ * test_lifecycle_contract - the P0-B ownership contract (roadmap §3 B4),
+ * exercised against the registry as it exists today.  Everything here must
+ * keep holding once hardware frames arrive; new failures are contract breaks,
+ * not test bugs.
+ */
+static void test_lifecycle_contract(void)
+{
+    printf("lifecycle contract (P0-B)\n");
+    accel_umm_reset();
+    int base = count_fds();
+    int memfd = memfd_create("tva-umm-life", 0);
+    if (memfd < 0) { CHECK(0, "memfd created"); return; }
+
+    tva_hw_frame_desc_t d, out;
+    fill_desc(&d, TVA_MEM_DMABUF);
+    uint64_t id = 0;
+    int ifd = -1;
+
+    /* --- double release: the second must fail and must not underflow --- */
+    CHECK(accel_umm_register(1, &d, memfd, &id) == 0, "register");
+    CHECK(accel_umm_import(2, id, &out, &ifd) == 0, "client 2 imports");
+    CHECK(accel_umm_release(2, id) == 0, "first release ok");
+    CHECK(accel_umm_release(2, id) == -ENOENT, "second release is ENOENT");
+    CHECK(accel_umm_find(id, &out) == 0, "object alive while owner holds it");
+    close(ifd);
+    CHECK(accel_umm_release(1, id) == 0, "owner releases");
+    CHECK(accel_umm_find(id, &out) == -ENOENT, "freed when last ref drops");
+
+    /* --- duplicate import from one client: two refs, two releases --- */
+    CHECK(accel_umm_register(1, &d, memfd, &id) == 0, "register again");
+    CHECK(accel_umm_import(2, id, &out, &ifd) == 0, "import #1");
+    int ifd2 = -1;
+    CHECK(accel_umm_import(2, id, &out, &ifd2) == 0, "import #2");
+    close(ifd); close(ifd2);
+    CHECK(accel_umm_release(2, id) == 0, "release ref #1");
+    CHECK(accel_umm_find(id, &out) == 0, "still alive with one ref left");
+    CHECK(accel_umm_release(2, id) == 0, "release ref #2");
+    CHECK(accel_umm_release(2, id) == -ENOENT, "no third ref to release");
+    CHECK(accel_umm_release(1, id) == 0, "owner frees it");
+    CHECK(accel_umm_find(id, &out) == -ENOENT, "gone after all refs drop");
+
+    /* --- stale handles: ids are monotonic, never reused --- */
+    uint64_t id_old = 0, id_new = 0;
+    CHECK(accel_umm_register(1, &d, memfd, &id_old) == 0, "register old");
+    CHECK(accel_umm_release(1, id_old) == 0, "owner frees old");
+    CHECK(accel_umm_register(1, &d, memfd, &id_new) == 0, "register new");
+    CHECK(id_new > id_old, "new id is greater (monotonic, no reuse)");
+    CHECK(accel_umm_release(1, id_old) == -ENOENT,
+          "stale handle release is ENOENT");
+    CHECK(accel_umm_import(3, id_old, &out, &ifd) == -ENOENT,
+          "stale handle import is ENOENT");
+    CHECK(accel_umm_import(3, id_new, &out, &ifd) == 0,
+          "live handle still importable");
+    close(ifd);
+    CHECK(accel_umm_release(3, id_new) == 0, "importer releases new");
+    CHECK(accel_umm_release(1, id_new) == 0, "owner releases new");
+
+    /* --- out-of-order release: free exactly when the LAST ref drops --- */
+    CHECK(accel_umm_register(1, &d, memfd, &id) == 0, "register OOO target");
+    CHECK(accel_umm_import(2, id, &out, &ifd) == 0, "OOO import a");
+    CHECK(accel_umm_import(3, id, &out, &ifd2) == 0, "OOO import b");
+    int ifd3 = -1;
+    CHECK(accel_umm_import(4, id, &out, &ifd3) == 0, "OOO import c");
+    close(ifd); close(ifd2); close(ifd3);
+    CHECK(accel_umm_release(3, id) == 0, "middle consumer releases first");
+    CHECK(accel_umm_find(id, &out) == 0, "still alive");
+    CHECK(accel_umm_release(4, id) == 0, "last consumer releases next");
+    CHECK(accel_umm_find(id, &out) == 0, "owner ref keeps it alive");
+    CHECK(accel_umm_release(1, id) == 0, "owner releases before consumer");
+    CHECK(accel_umm_find(id, &out) == 0, "still alive for consumer a");
+    CHECK(accel_umm_release(2, id) == 0, "final consumer releases");
+    CHECK(accel_umm_find(id, &out) == -ENOENT, "freed only at the last drop");
+
+    /* --- churn: register/import/cleanup loop leaks no fds or objects --- */
+    const int churn = 64;
+    for (int i = 0; i < churn; i++) {
+        uint64_t cid;
+        if (accel_umm_register(1, &d, memfd, &cid) != 0) { CHECK(0, "churn reg"); break; }
+        int fd_i = -1;
+        if (accel_umm_import(50 + (i % 4), cid, &out, &fd_i) == 0) {
+            /* importer may vanish without releasing: disconnect cleans up */
+            if (i % 2 == 0) accel_umm_release(50 + (i % 4), cid);
+            close(fd_i);
+        }
+        accel_umm_client_cleanup(50 + (i % 4));
+        accel_umm_release(1, cid);
+    }
+    accel_umm_stats_t st;
+    accel_umm_stats(&st);
+    CHECK(st.live_objects == 0, "churn leaves no live objects");
+    CHECK(count_fds() == base + 1,
+          "churn leaks no fds (only the test memfd remains)");
+    CHECK(st.cleanup_dropped >= churn / 2, "cleanup counter tracked");
+
+    /* --- disconnect during in-flight refs frees exactly the right object --- */
+    CHECK(accel_umm_register(1, &d, memfd, &id) == 0, "register target");
+    CHECK(accel_umm_register(9, &d, memfd, &(uint64_t){0}) == 0,
+          "register unrelated");
+    CHECK(accel_umm_import(9, id, &out, &ifd) == 0, "client 9 in-flight");
+    close(ifd);
+    CHECK(accel_umm_client_cleanup(9) >= 1, "in-flight refs cleaned");
+    CHECK(accel_umm_find(id, &out) == 0, "owner ref survives client 9 exit");
+    CHECK(accel_umm_release(1, id) == 0, "owner releases target");
+    CHECK(count_fds() == base + 1, "fd hygiene restored");
+
+    close(memfd);
+    accel_umm_reset();
+    CHECK(count_fds() == base, "reset closes everything");
+}
+
 int main(void)
 {
     test_metadata_only();
+    test_lifecycle_contract();
     test_dmabuf_fd_lifecycle();
     test_client_disconnect_cleanup();
     test_invalid_inputs();
