@@ -143,9 +143,10 @@ LockSurface 一致、fstat size 正确、FD_CLOEXEC 置位、fd target `/dmabuf:
 | **Chrome 导入 dma-buf 并播放（Vulkan 合成）** | **PASS** | 真机 Chrome 158 | `node scripts/chrome-play-check.mjs --video v.mp4 --seconds N` | 720p 463 / 1080p 455 / soak 610s 18276 帧、截图正确、无崩溃 | 需 `scripts/chrome-tva.sh`（shim + hardware-video-device-path + feature 集） |
 | **Chrome 播放（GL 合成）** | **CONDITIONAL** | 真机 Chrome 158 | `... --gl` | 0 stored frame，回落软解；画面正确 | 需 VPP 支持 AR24/BGR4 输出后复测（未做） |
 | `vaAcquireBufferHandle` | NOT_IMPLEMENTED | — | `check-coverage`（1 UNSUPP） | — | 按路线图 P1 |
-| fence / sync_file | NOT_IMPLEMENTED | — | — | `fence` 恒 0 | P0-B 设计后实现；`ACCEL_CAP_FENCE` 不置位 |
+| P0-B 帧状态机/所有权契约 | **PASS（registry 门控）** | host | `make test-umm`（state-machine + lifecycle 组） | publish/import 门控、fence slot dup/move、stale handle、churn 无泄漏 | 设计见 `doc/FRAME-SYNC-DESIGN.md`；`ACCEL_CAP_FENCE` 仍不置位 |
+| fence / sync_file | NOT_IMPLEMENTED（wire 侧） | — | — | `fence` 恒 0；registry 已有 fence fd 承载（publish/take） | 等 P0-C1 fence 实测后接 wire；`ACCEL_CAP_FENCE` 不置位 |
 | **MediaCodec ImageReader 原型（P0-C1）** | **PASS** | 原生侧 Bionic（run_native） | `build-ndk.sh` 后 `LD_LIBRARY_PATH=/apex/com.android.i18n/lib64 ./build-ndk/image-reader-probe <h264> 320 <ref>` | 320 帧、22 个独立 AHB（编解码器输出轮转，非 CPU 拷贝）、dma-buf fd 6/6 真实（`/dmabuf:qcom,system`）、Y 平面与软解**逐字节一致**（stride 1280 线性）、teardown 后 fd 无泄漏（23≤49） | **发现**：QC 解码器默认输出 UBWC（AHB 格式 0x7F000789），`AImage_getPlaneData` 是压缩字节；加 `vendor.qti-vdec-ubwc=0` + `KEY_COLOR_FORMAT=19` + `AImageReader_newWithUsage(CPU_READ_OFTEN\|GPU_SAMPLED_IMAGE)` 后输出变**线性**（0x7F000784）——这是真零拷贝可行的前提 |
-| 长时间稳定性（>10 min） | PASS（Vulkan 播放 10 min） | 真机 | soak 脚本 | GPU fd 174→173、daemon fd 稳定 | 30 min+ 长测未跑（P2） |
+| **UMM 状态机/fence 承载（P0-C2 registry 部分）** | **PASS（host）** | host | `make test-umm` | publish/take_fence/state API + 门控测试全过；wire ABI 未动 | ImageReader→UMM 接线（C2 后半）未做 || 长时间稳定性（>10 min） | PASS（Vulkan 播放 10 min） | 真机 | soak 脚本 | GPU fd 174→173、daemon fd 稳定 | 30 min+ 长测未跑（P2） |
 
 ---
 

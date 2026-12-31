@@ -42,8 +42,12 @@ FREE
 - consumer release 同步对象（阶段 2：fence fd；阶段 1：`vaSyncSurface`/slot 回收）；
 - 当前 owner（PRODUCER/CONSUMER/FREE）与最后一次转换原因（debug 日志）。
 
-阶段 1（现在）状态机存在于 UMM 引用计数 + ring seq 配对中；阶段 2（P0-C）
-把 READY/RELEASE_PENDING 显式化到每槽描述符，`seq` 语义不动。
+阶段 1（本轮已实现）：UMM registry 落实了 `PRODUCER_OWNED → READY` 门控 ——
+`accel_umm_publish()`（可携带 producer fence fd）、`import` 在 READY 前拒绝
+（-EAGAIN）、`accel_umm_take_fence()` 一次性移出 fence fd、
+`accel_umm_state()` 读取状态；`tests/accel_umm_test.c` 的 `test_state_machine()`
+钉住全部门控。阶段 2（P0-C）把 READY/RELEASE_PENDING 显式化到每槽描述符，
+`seq` 语义不动。
 
 ## 3. Fence 可用性（B2，已核对本机 NDK r30 sysroot）
 

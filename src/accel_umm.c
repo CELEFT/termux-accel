@@ -30,6 +30,8 @@ struct umm_obj {
     tva_hw_frame_desc_t desc;
     int fd;                 /* owned dup, -1 for metadata-only */
     uint32_t refs;
+    accel_umm_state_t state;    /* P0-B frame lifecycle */
+    int fence_fd;               /* producer completion fence, -1 = none */
 };
 
 struct umm_ref {
@@ -89,6 +91,10 @@ static void drop_ref_count(struct umm_obj *o, uint32_t n)
         if (o->fd >= 0)
             close(o->fd);
         o->fd = -1;
+        if (o->fence_fd >= 0)
+            close(o->fence_fd);
+        o->fence_fd = -1;
+        o->state = ACCEL_UMM_FREE;
         o->in_use = 0;
         g_stats.total_released++;
     }
@@ -141,6 +147,8 @@ int accel_umm_register(int32_t client_id, const tva_hw_frame_desc_t *desc,
     o->desc.ubo_id = o->id;
     o->fd = dupfd;
     o->refs = 1;
+    o->state = ACCEL_UMM_PRODUCER_OWNED;
+    o->fence_fd = -1;
 
     r->ubo_id = o->id;
     r->count = 1;
@@ -155,6 +163,68 @@ int accel_umm_register(int32_t client_id, const tva_hw_frame_desc_t *desc,
     return 0;
 }
 
+int accel_umm_state(uint64_t ubo_id, accel_umm_state_t *state_out)
+{
+    if (!state_out)
+        return -EINVAL;
+    pthread_mutex_lock(&g_lock);
+    struct umm_obj *o = find_obj(ubo_id);
+    if (!o) {
+        pthread_mutex_unlock(&g_lock);
+        return -ENOENT;
+    }
+    *state_out = o->state;
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
+int accel_umm_publish(uint64_t ubo_id, int fence_fd)
+{
+    pthread_mutex_lock(&g_lock);
+    struct umm_obj *o = find_obj(ubo_id);
+    if (!o) {
+        pthread_mutex_unlock(&g_lock);
+        return -ENOENT;
+    }
+    if (o->state != ACCEL_UMM_PRODUCER_OWNED) {
+        pthread_mutex_unlock(&g_lock);
+        return -EINVAL;         /* double publish / publish after release */
+    }
+    int held = -1;
+    if (fence_fd >= 0) {
+        held = fcntl(fence_fd, F_DUPFD_CLOEXEC, 0);
+        if (held < 0) {
+            pthread_mutex_unlock(&g_lock);
+            return -errno;
+        }
+    }
+    o->fence_fd = held;
+    o->state = ACCEL_UMM_READY;
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
+int accel_umm_take_fence(uint64_t ubo_id, int *fd_out)
+{
+    if (!fd_out)
+        return -EINVAL;
+    pthread_mutex_lock(&g_lock);
+    struct umm_obj *o = find_obj(ubo_id);
+    if (!o || !o->in_use) {
+        pthread_mutex_unlock(&g_lock);
+        return -ENOENT;
+    }
+    if (o->fence_fd < 0) {
+        *fd_out = -1;           /* CPU-complete: nothing to move */
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    *fd_out = o->fence_fd;      /* move: the forwarder closes it after send */
+    o->fence_fd = -1;
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
 int accel_umm_import(int32_t client_id, uint64_t ubo_id,
                      tva_hw_frame_desc_t *desc_out, int *fd_out)
 {
@@ -163,6 +233,12 @@ int accel_umm_import(int32_t client_id, uint64_t ubo_id,
 
     pthread_mutex_lock(&g_lock);
     struct umm_obj *o = find_obj(ubo_id);
+    if (o && o->state != ACCEL_UMM_READY) {
+        /* P0-B: consuming a frame the producer has not published is
+         * the half-frame read the contract forbids. */
+        pthread_mutex_unlock(&g_lock);
+        return -EAGAIN;
+    }
     if (!o) {
         pthread_mutex_unlock(&g_lock);
         return -ENOENT;
@@ -293,9 +369,13 @@ void accel_umm_reset(void)
     for (int i = 0; i < ACCEL_UMM_MAX_UBOS; i++) {
         if (g_objs[i].in_use && g_objs[i].fd >= 0)
             close(g_objs[i].fd);
+        if (g_objs[i].in_use && g_objs[i].fence_fd >= 0)
+            close(g_objs[i].fence_fd);
         g_objs[i].in_use = 0;
         g_objs[i].fd = -1;
+        g_objs[i].fence_fd = -1;
         g_objs[i].refs = 0;
+        g_objs[i].state = ACCEL_UMM_FREE;
     }
     memset(g_refs, 0, sizeof(g_refs));
     memset(&g_stats, 0, sizeof(g_stats));

@@ -71,6 +71,7 @@ static void test_metadata_only(void)
     fill_desc(&d, TVA_MEM_MEMFD);
     uint64_t id = 0;
     CHECK(accel_umm_register(11, &d, -1, &id) == 0, "register memfd");
+    CHECK(accel_umm_publish(id, -1) == 0, "publish id");
     CHECK(id != 0, "id is non-zero");
     CHECK(accel_umm_find(id, &out) == 0, "find");
     CHECK(out.ubo_id == id && out.mem_type == TVA_MEM_MEMFD &&
@@ -113,6 +114,7 @@ static void test_dmabuf_fd_lifecycle(void)
     fill_desc(&d, TVA_MEM_DMABUF);
     uint64_t id = 0;
     CHECK(accel_umm_register(7, &d, memfd, &id) == 0, "register dmabuf");
+    CHECK(accel_umm_publish(id, -1) == 0, "publish id");
     close(memfd);
     CHECK(count_fds() == base + 1, "registry holds exactly one dup");
 
@@ -148,7 +150,9 @@ static void test_client_disconnect_cleanup(void)
     fill_desc(&d, TVA_MEM_DMABUF);
     uint64_t id_a = 0, id_b = 0;
     CHECK(accel_umm_register(3, &d, memfd, &id_a) == 0, "client 3 creates A");
+    CHECK(accel_umm_publish(id_a, -1) == 0, "publish A");
     CHECK(accel_umm_register(3, &d, memfd, &id_b) == 0, "client 3 creates B");
+    CHECK(accel_umm_publish(id_b, -1) == 0, "publish B");
     CHECK(id_a != id_b, "ids are distinct");
 
     int fd = -1;
@@ -286,6 +290,7 @@ static void test_lifecycle_contract(void)
 
     /* --- double release: the second must fail and must not underflow --- */
     CHECK(accel_umm_register(1, &d, memfd, &id) == 0, "register");
+    CHECK(accel_umm_publish(id, -1) == 0, "publish id");
     CHECK(accel_umm_import(2, id, &out, &ifd) == 0, "client 2 imports");
     CHECK(accel_umm_release(2, id) == 0, "first release ok");
     CHECK(accel_umm_release(2, id) == -ENOENT, "second release is ENOENT");
@@ -296,6 +301,7 @@ static void test_lifecycle_contract(void)
 
     /* --- duplicate import from one client: two refs, two releases --- */
     CHECK(accel_umm_register(1, &d, memfd, &id) == 0, "register again");
+    CHECK(accel_umm_publish(id, -1) == 0, "publish id");
     CHECK(accel_umm_import(2, id, &out, &ifd) == 0, "import #1");
     int ifd2 = -1;
     CHECK(accel_umm_import(2, id, &out, &ifd2) == 0, "import #2");
@@ -310,8 +316,10 @@ static void test_lifecycle_contract(void)
     /* --- stale handles: ids are monotonic, never reused --- */
     uint64_t id_old = 0, id_new = 0;
     CHECK(accel_umm_register(1, &d, memfd, &id_old) == 0, "register old");
+    CHECK(accel_umm_publish(id_old, -1) == 0, "publish old");
     CHECK(accel_umm_release(1, id_old) == 0, "owner frees old");
     CHECK(accel_umm_register(1, &d, memfd, &id_new) == 0, "register new");
+    CHECK(accel_umm_publish(id_new, -1) == 0, "publish new");
     CHECK(id_new > id_old, "new id is greater (monotonic, no reuse)");
     CHECK(accel_umm_release(1, id_old) == -ENOENT,
           "stale handle release is ENOENT");
@@ -325,6 +333,7 @@ static void test_lifecycle_contract(void)
 
     /* --- out-of-order release: free exactly when the LAST ref drops --- */
     CHECK(accel_umm_register(1, &d, memfd, &id) == 0, "register OOO target");
+    CHECK(accel_umm_publish(id, -1) == 0, "publish id");
     CHECK(accel_umm_import(2, id, &out, &ifd) == 0, "OOO import a");
     CHECK(accel_umm_import(3, id, &out, &ifd2) == 0, "OOO import b");
     int ifd3 = -1;
@@ -344,6 +353,7 @@ static void test_lifecycle_contract(void)
     for (int i = 0; i < churn; i++) {
         uint64_t cid;
         if (accel_umm_register(1, &d, memfd, &cid) != 0) { CHECK(0, "churn reg"); break; }
+        accel_umm_publish(cid, -1);
         int fd_i = -1;
         if (accel_umm_import(50 + (i % 4), cid, &out, &fd_i) == 0) {
             /* importer may vanish without releasing: disconnect cleans up */
@@ -362,6 +372,7 @@ static void test_lifecycle_contract(void)
 
     /* --- disconnect during in-flight refs frees exactly the right object --- */
     CHECK(accel_umm_register(1, &d, memfd, &id) == 0, "register target");
+    CHECK(accel_umm_publish(id, -1) == 0, "publish id");
     CHECK(accel_umm_register(9, &d, memfd, &(uint64_t){0}) == 0,
           "register unrelated");
     CHECK(accel_umm_import(9, id, &out, &ifd) == 0, "client 9 in-flight");
@@ -376,9 +387,83 @@ static void test_lifecycle_contract(void)
     CHECK(count_fds() == base, "reset closes everything");
 }
 
+
+/*
+ * test_state_machine - the P0-B lifecycle gates now enforced by the
+ * registry: PRODUCER_OWNED -> publish -> READY -> import; a frame the
+ * producer has not published cannot be imported; the producer fence fd is
+ * dup'd on publish and moved out exactly once by take_fence.
+ */
+static void test_state_machine(void)
+{
+    int ifd = -1;
+    printf("frame state machine (P0-B gates)\n");
+    accel_umm_reset();
+    int base = count_fds();
+    int memfd = memfd_create("tva-umm-state", 0);
+    int fence = memfd_create("tva-umm-fence", 0);
+    if (memfd < 0 || fence < 0) { CHECK(0, "memfds created"); return; }
+
+    tva_hw_frame_desc_t d, out;
+    fill_desc(&d, TVA_MEM_DMABUF);
+    uint64_t id = 0;
+    accel_umm_state_t st;
+
+    CHECK(accel_umm_register(1, &d, memfd, &id) == 0, "register");
+    CHECK(accel_umm_state(id, &st) == 0 && st == ACCEL_UMM_PRODUCER_OWNED,
+          "state starts PRODUCER_OWNED");
+
+    CHECK(accel_umm_import(2, id, &out, &(int){-1}) == -EAGAIN,
+          "import before publish rejected (-EAGAIN)");
+    CHECK(accel_umm_publish(0xdeadbeefULL, -1) == -ENOENT,
+          "publish unknown id rejected");
+    CHECK(accel_umm_publish(id, 9999) == -EBADF,
+          "publish with invalid fence fd rejected");
+
+    CHECK(accel_umm_publish(id, fence) == 0, "publish with producer fence");
+    CHECK(accel_umm_publish(id, -1) == -EINVAL, "double publish rejected");
+    CHECK(accel_umm_state(id, &st) == 0 && st == ACCEL_UMM_READY,
+          "state is READY after publish");
+
+    int taken = -1;
+    CHECK(accel_umm_take_fence(id, &taken) == 0 && taken >= 0,
+          "take_fence moves the fence out");
+    CHECK(fcntl(taken, F_GETFD) & FD_CLOEXEC, "moved fence has CLOEXEC");
+    int taken2 = -2;
+    CHECK(accel_umm_take_fence(id, &taken2) == 0 && taken2 == -1,
+          "second take sees CPU-complete (-1)");
+    close(taken);
+
+    CHECK(accel_umm_import(2, id, &out, &ifd) == 0,
+          "import allowed once READY");
+    close(ifd);
+    CHECK(accel_umm_release(2, id) == 0, "consumer releases");
+    CHECK(accel_umm_state(id, &st) == 0 && st == ACCEL_UMM_READY,
+          "state stays READY while owner holds refs");
+
+    CHECK(accel_umm_release(1, id) == 0, "owner releases");
+    CHECK(accel_umm_state(id, &st) == -ENOENT, "freed object has no state");
+    CHECK(count_fds() == base + 2,
+          "fence fd closed with the object (test memfds remain)");
+
+    /* metadata-only objects follow the same gate */
+    uint64_t meta_id = 0;
+    fill_desc(&d, TVA_MEM_MEMFD);
+    CHECK(accel_umm_register(1, &d, -1, &meta_id) == 0, "register metadata");
+    CHECK(accel_umm_import(2, meta_id, &out, &ifd) == -EAGAIN,
+          "metadata import before publish rejected");
+    CHECK(accel_umm_publish(meta_id, -1) == 0, "publish metadata");
+    CHECK(accel_umm_import(2, meta_id, &out, &ifd) == 0 && ifd == -1,
+          "metadata import after publish (no fd)");
+
+    close(memfd); close(fence);
+    accel_umm_reset();
+}
+
 int main(void)
 {
     test_metadata_only();
+    test_state_machine();
     test_lifecycle_contract();
     test_dmabuf_fd_lifecycle();
     test_client_disconnect_cleanup();

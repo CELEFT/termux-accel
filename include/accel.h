@@ -354,10 +354,37 @@ typedef struct accel_umm_stats {
     uint64_t cleanup_dropped;
 } accel_umm_stats_t;
 
-/* Register a new UBO owned by client_id.  `dmabuf_fd` may be -1 for metadata
- * only; otherwise the registry dups it and the caller keeps its own fd. */
+/* Frame lifecycle state (P0-B contract, doc/FRAME-SYNC-DESIGN.md §2).
+ *
+ *   register  -> PRODUCER_OWNED   (the producer is writing the frame)
+ *   publish   -> READY            (write complete; import is now allowed)
+ *   release*  -> (refs drop)      ... last ref frees the object back to FREE
+ *
+ * import before publish is rejected (-EAGAIN): consuming a frame the
+ * producer has not finished writing is the exact "half frame read" the
+ * contract forbids.  ACCEL_CAP_FENCE stays unset until the fence plumbing
+ * has device tests; the fence slots here are scaffolding, not a capability. */
+typedef enum {
+    ACCEL_UMM_FREE = 0,
+    ACCEL_UMM_PRODUCER_OWNED,
+    ACCEL_UMM_READY,
+} accel_umm_state_t;
+
+/* Register a new UBO owned by client_id; it starts in PRODUCER_OWNED.
+ * `dmabuf_fd` may be -1 for metadata only; otherwise the registry dups it
+ * and the caller keeps its own fd. */
 int  accel_umm_register(int32_t client_id, const tva_hw_frame_desc_t *desc,
                         int dmabuf_fd, uint64_t *ubo_id_out);
+/* PRODUCER_OWNED -> READY.  `fence_fd` is the producer completion fence
+ * (sync_file) or -1 when the write is CPU-complete; a valid fd is dup'd and
+ * held until accel_umm_take_fence() moves it out. */
+int  accel_umm_publish(uint64_t ubo_id, int fence_fd);
+/* Move the producer fence out (SCM_RIGHTS forwarding consumes it): *fd_out
+ * receives the held fd (or -1 when CPU-complete) and the slot clears.  A
+ * second take is -ENOENT. */
+int  accel_umm_take_fence(uint64_t ubo_id, int *fd_out);
+/* Current lifecycle state. */
+int  accel_umm_state(uint64_t ubo_id, accel_umm_state_t *state_out);
 /* Import: adds one reference for client_id, returns the full descriptor and
  * (when present) a fresh dup of the fd.  Caller must close *fd_out. */
 int  accel_umm_import(int32_t client_id, uint64_t ubo_id,
