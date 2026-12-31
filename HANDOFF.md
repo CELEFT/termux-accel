@@ -52,7 +52,7 @@ export LIBVA_DRIVERS_PATH=$PWD/vaapi LIBVA_DRIVER_NAME=tva DISPLAY=:0 TVA_VA_SLO
 | 编码 | 环境变量 | stored 帧数 |
 |---|---|---|
 | H.264 720p | 仅 `TVA_VA_PS_FILE=testdata/h264_baseline.h264`（无需 `SPS_SYNTH`）；或仅 `TVA_VA_PS_L0=2` | 90 / 90 |
-| H.264 720p 无 env | 无 | 3（I 帧可解；首个 P slice 拒 `l0_default_unavailable`，粘性 fail-fast） |
+| H.264 720p 无 env | 无 | **90**（零配置：占位 PPS + 首个 override=0 slice 的 in-band PPS 修正） |
 | HEVC 2K / 4K / 720p | 仅 `TVA_VA_PS_FILE=<对应 .h265>`；无 env 为 0（`reason=ps_unavailable` 立即拒） | 30 / 30 / 90 |
 | AV1 2K / 4K 真实 | 仅 `TVA_VA_PS_FILE=<对应 ivf>`（AV1 无 env 为 0） | 30 / 60 |
 | VP8 / VP9 | 无 | 90 / 90 |
@@ -98,12 +98,13 @@ AV1 输入不要再强制 `-f av1`，按 `使用文档.md` §7.2 的命令直接
      `tva_va_link_open()` 的 context 在 `vaTerminate` 时会 `close(0)`，Chrome 的
      `close()` 覆盖层发现 fd 0 被其 ScopedFD 拥有 → 直接 abort GPU 进程
      （日志 `Crashing due to FD ownership violation`）。现初始化为 -1。
-  - **剩余**：(a) Vulkan 合成路径下 video 层显示为纯绿（0,124,0）——
-    画布 `drawImage(video)` 读回的像素正确（avg 122/130/126，testsrc2 色条），
-    说明解码/导出数据正确，问题在合成器对线性 NV12 dma-buf 的采样/导入；
-    (b) 默认 GL 路径不再崩，但 `PickDecoderOutputFormat` 初始化 ImageProcessor
-    后解码器被销毁（回落软解），原因未查；(c) fence 仍为 0，真零拷贝未做。
-    (d) 若 PPS 默认 L0=0（常见），Chrome 报 0 与 ffmpeg 一样落入歧义拒绝。
+  3. H.264 零配置 PPS 修正（2026-12-31 晚）：之前合成出的 PPS 用 I 帧的 l0=0 当默认值，
+     override=0 的 P/B slice 因此被错解；现在首个 override=0 的 P/B slice 用客户端上报的
+     PPS 默认值重建 PPS 并随该 slice **in-band** 下发（`tva_va.c` EndPicture）。
+     **修好后 Chrome 的“绿屏”也消失了**（截图 testsrc2 色条正确，stored frame 213–230/10s）。
+  - **剩余**：(a) 默认 GL 合成路径（不带 `--use-vulkan`）不再崩，但
+    `PickDecoderOutputFormat` 初始化 ImageProcessor 后解码器被销毁（回落软解），原因未查；
+    (b) fence 仍为 0，真零拷贝未做；(c) `vaAcquireBufferHandle` 未实现。
 
 ---
 

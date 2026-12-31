@@ -185,6 +185,10 @@ struct tva_va_context {
     int          slice_conflict;
     int          ps_sent;
     int          ps_refused;         /* sticky fail-closed until in-band PS */
+    /* What the synthetic PPS currently carries: used to re-send an updated
+     * PPS when a later slice reveals the real PPS default (H.264). */
+    int          ps_is_synth;
+    int          ps_cur_l0, ps_cur_l1, ps_cur_pps_id;
 
     /* VP8: ffmpeg hands over the frame data without the frame tag and the
      * key-frame header; these two VA buffers let the driver rebuild them. */
@@ -3432,15 +3436,24 @@ static VAStatus h264_recover_ps(struct tva_va_driver *d, struct tva_va_context *
                 /* I slices carry no reference list at all: the VA slice
                  * parameters leave num_ref_idx_l0/l1_active_minus1 at 0 (and
                  * Chrome submits 0 there, because the syntax element does
-                 * not exist for I slices).  Reading that as "PPS default
-                 * unknown" made every I-only picture from Chrome fail and
-                 * killed the whole decode.  Only P/B slices reference the
-                 * PPS defaults, so only those need the fail-closed check. */
+                 * not exist for I slices).  Only P/B slices reference the
+                 * PPS defaults, so only those need the fail-closed check.
+                 *
+                 * For a P/B slice with num_ref_idx_active_override_flag == 0,
+                 * va.h requires the client to put the PPS default into
+                 * num_ref_idx_l0/l1_active_minus1.  ffmpeg's vaapi_h264.c does
+                 * (sl->ref_count[0]-1 is pps->ref_count[0]-1 when the override
+                 * flag is 0) and Chrome's H264 parser does.  So a reported 0
+                 * there is a legitimate "default 0", not an unknown value;
+                 * the refusal is kept only when the slice header could not be
+                 * parsed and the override flag is therefore unknown. */
                 const int is_intra_slice = sh_ok && sh.is_i;
-                if (!is_intra_slice && !strcmp(l0_src, "vaapi_slice") && l0 == 0) {
+                const int default_known =
+                    sh_ok && (sh.is_p || sh.is_b) && !sh.has_override;
+                if (!is_intra_slice && !default_known &&
+                    !strcmp(l0_src, "vaapi_slice") && l0 == 0) {
                     DBG("H264_PPS_REBUILD_REFUSED: reason=l0_default_unavailable "
-                        "reported=0 pps_id=%u override=%d source=%s "
-                        "hint=set TVA_VA_PS_FILE to the stream (or TVA_VA_PS_L0 to its PPS default)",
+                        "reported=0 pps_id=%u override=%d source=%s",
                         pps_id, sh_ok ? (int)sh.has_override : -1, l0_src);
             return pic_fail(d, c);
                 }
@@ -3455,6 +3468,10 @@ static VAStatus h264_recover_ps(struct tva_va_driver *d, struct tva_va_context *
                 DBG("H.264: synthesised SPS+PPS n=%zu pps_id=%u l0=%d l1=%d "
                     "l0_src=%s override=%d", n, pps_id, l0, l1, l0_src,
                     sh_ok ? (int)sh.has_override : -1);
+                c->ps_cur_l0 = l0;
+                c->ps_cur_l1 = l1;
+                c->ps_cur_pps_id = (int)pps_id;
+                c->ps_is_synth = 1;
             }
 
             if (n == 0) {
@@ -3608,6 +3625,82 @@ static VAStatus tva_EndPicture(VADriverContextP ctx, VAContextID id)
             if (prc != VA_STATUS_SUCCESS) {
                 c->ps_refused = 1;
                 return prc;
+            }
+        }
+    }
+
+    /* H.264 zero-config: the first picture is usually an I slice, which has
+     * no num_ref_idx syntax at all, so the PPS synthesised from it carries
+     * l0=l1=0 as a placeholder.  The first P/B slice with override=0 is where
+     * the real PPS default appears (the client fills the default into the VA
+     * slice parameters per va.h).  Rebuild the PPS and send it in-band with
+     * that slice: the backend classifies a unit that carries both parameter
+     * sets and picture data as picture data, and MediaCodec parses the
+     * in-band PPS.  No TVA_VA_PS_FILE / TVA_VA_PS_L0 is needed. */
+    if (codec_of_profile(c->profile) == ACCEL_CODEC_H264 && c->ps_sent &&
+        c->ps_is_synth && c->have_pic && c->have_slice && !c->slice_conflict) {
+        tva_h264_sps_info_t si;
+        memset(&si, 0, sizeof si);
+        si.log2_max_frame_num_minus4 = c->pic.seq_fields.bits.log2_max_frame_num_minus4;
+        si.pic_order_cnt_type = c->pic.seq_fields.bits.pic_order_cnt_type;
+        si.log2_max_pic_order_cnt_lsb_minus4 = c->pic.seq_fields.bits.log2_max_pic_order_cnt_lsb_minus4;
+        si.frame_mbs_only_flag = c->pic.seq_fields.bits.frame_mbs_only_flag;
+        si.delta_pic_order_always_zero_flag = c->pic.seq_fields.bits.delta_pic_order_always_zero_flag;
+        si.redundant_pic_cnt_present_flag = c->pic.pic_fields.bits.redundant_pic_cnt_present_flag;
+        tva_h264_slice_hdr_t sh;
+        memset(&sh, 0, sizeof sh);
+        const uint8_t *sn = NULL;
+        size_t sl = 0;
+        int sh_ok = 0;
+        if (h264_find_slice_nal(c->bs, c->bs_len, &c->slice, c->have_slice, &sn, &sl))
+            sh_ok = tva_h264_slice_parse(sn, sl, &si, &sh) == 0;
+        if (sh_ok && (sh.is_p || sh.is_b) && !sh.has_override) {
+            int nl0 = (int)c->slice.num_ref_idx_l0_active_minus1;
+            int nl1 = sh.is_b ? (int)c->slice.num_ref_idx_l1_active_minus1 : 0;
+            int npps = (int)sh.pic_parameter_set_id;
+            if (nl0 > 31 || nl1 > 31 || npps > 255) {
+                DBG("H264_PPS_UPDATE_REFUSED: reason=out_of_range l0=%d l1=%d pps=%d",
+                    nl0, nl1, npps);
+                return pic_fail(d, c);
+            }
+            if (nl0 != c->ps_cur_l0 || nl1 != c->ps_cur_l1 ||
+                npps != c->ps_cur_pps_id) {
+                uint8_t ps[512];
+                size_t nps = tva_h264_build_sps_pps_ex(&c->pic, nl0, nl1,
+                                                       (unsigned)npps, c->profile,
+                                                       ps, sizeof ps);
+                if (nps == 0) {
+                    DBG("H264_PPS_UPDATE_REFUSED: reason=builder_rejected");
+                    return pic_fail(d, c);
+                }
+                /* The slice data buffers do not carry a start code (the
+                 * normal path lets submit_unit prepend one).  The in-band
+                 * unit needs its own, or the daemon sees only SPS+PPS and
+                 * files the whole unit into the CSD, picture and all. */
+                size_t sc = 0;
+                if (!(c->bs_len >= 3 && c->bs[0] == 0 && c->bs[1] == 0 &&
+                      (c->bs[2] == 1 ||
+                       (c->bs_len >= 4 && c->bs[2] == 0 && c->bs[3] == 1))))
+                    sc = 4;
+                size_t total = nps + sc + c->bs_len;
+                uint8_t *au = malloc(total);
+                if (!au) return pic_fail(d, c);
+                memcpy(au, ps, nps);
+                if (sc) {
+                    static const uint8_t sc4[4] = { 0, 0, 0, 1 };
+                    memcpy(au + nps, sc4, 4);
+                }
+                memcpy(au + nps + sc, c->bs, c->bs_len);
+                int urc = submit_unit(d, au, total, c->target, 0);
+                free(au);
+                if (urc < 0) return pic_fail(d, c);
+                DBG("H.264: PPS default updated in-band l0=%d l1=%d pps_id=%d "
+                    "(was l0=%d l1=%d pps_id=%d)", nl0, nl1, npps,
+                    c->ps_cur_l0, c->ps_cur_l1, c->ps_cur_pps_id);
+                c->ps_cur_l0 = nl0;
+                c->ps_cur_l1 = nl1;
+                c->ps_cur_pps_id = npps;
+                merged_au = 1;   /* the slice went out with the updated PPS */
             }
         }
     }
