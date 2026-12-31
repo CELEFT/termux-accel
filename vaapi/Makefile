@@ -95,7 +95,12 @@ check-coverage: all $(COVERAGE)
 # Device test for vaExportSurfaceHandle(DRM_PRIME_2) over real dma-buf fds.
 # Needs the native daemon built with HAVE_AHB (ACCEL_CAP_DMABUF) + X display.
 EXPORT_TEST := tva_va_export_test
-$(EXPORT_TEST): tva_va_export_test.c
+EXPORT_DUMP := tva_export_dump
+$(EXPORT_DUMP): tva_export_dump.c
+	$(CC) -O2 -Wall -Wextra -std=c11 -o $@ $< -lva -lva-x11 -lX11
+export-dump: all $(EXPORT_DUMP)
+	LIBVA_DRIVERS_PATH=$(CURDIR) LIBVA_DRIVER_NAME=tva ./$(EXPORT_DUMP) $(SIZES)
+.PHONY: export-dump
 	$(CC) -O2 -Wall -Wextra -std=c11 -o $@ $< -lva -lva-x11 -lX11
 $(OBJ)/tva_va_export_test: tva_va_export_test.c | $(OBJ)
 	$(CC) -O2 -Wall -Wextra -std=c11 -o $@ $< -lva -lva-x11 -lX11
@@ -116,7 +121,7 @@ test-slice-conflict: $(OBJ)/tva_va_conflict_test
 .PHONY: test-slice-conflict
 
 clean:
-	rm -rf $(OBJ) $(TARGET) $(SMOKE) $(ENCSMOKE) $(COVERAGE) $(EXPORT_TEST)
+	rm -rf $(OBJ) $(TARGET) $(SMOKE) $(ENCSMOKE) $(COVERAGE) $(EXPORT_TEST) $(EXPORT_DUMP)
 
 # Exact-byte PPS tests.  The expected bytes come from the stream, never from
 # the builder: it must derive them from the input fields alone.
