@@ -30,11 +30,13 @@ ffmpeg / mpv / 任意 VA-API 应用
 | Chrome 加载 tva 驱动并选中 `VaapiVideoDecoder` | ✅ 已打通（`scripts/chrome-tva.sh`） |
 | `vaExportSurfaceHandle(DRM_PRIME_2)` / dma-buf 导出 | ✅ **Phase 2 MVP 已实现并实测**（`check-export` 28 PASS；原生 daemon AHB 分配 + fd 下发，导出 fd 独立 mmap 读回正确画面） |
 | Chrome 真正硬解播放（端到端） | ✅ 已实测（Vulkan 合成路径导入 dma-buf，720p/1080p/10 min soak PASS；GL 路径回落软解） |
-| fence / 真零拷贝渲染管线（videopipe） | ❌ fence 仍为 0；MediaCodec 仍 ByteBuffer 输出经 memfd 环拷入 dma-buf 后备（`doc/VIDEOPIPE-DESIGN.md`） |
+| ImageReader 输出模式（`TVA_MC_OUTPUT=image-reader`，实验，受控开关） | ✅ 真机 PASS：五种编码与 ByteBuffer 基线一致（H.264 与软解逐字节一致）；默认路径不变（`scripts/check-vaapi-reader.sh` 可复验） |
+| fence / 真零拷贝渲染管线（videopipe） | ❌ fence 仍为 0；MediaCodec 输出尚未把 dma-buf fd 交给驱动（C3），仍经环槽拷入 dma-buf 后备（`doc/VIDEOPIPE-DESIGN.md`、`doc/DELIVERABLE-GAP.md`） |
 | 微内核实验性脚手架（UMM/UBO 注册表 + 断连回收 + 单测） | 🧪 已加入（`doc/MICROKERNEL-EXPERIMENT.md`） |
 
-**Phase 2 的 dma-buf 导出 MVP 已完成**；剩余是 Chrome 实播验证、fence/sync_file、真零拷贝
-与 `vaAcquireBufferHandle`，以及已登记的覆盖边界与性能项。
+**Phase 2 的 dma-buf 导出 MVP 与 Chrome 实播已通过**；剩余差距见
+[`doc/DELIVERABLE-GAP.md`](doc/DELIVERABLE-GAP.md)（最新发现：驱动无锁，ffmpeg 默认
+多线程下偶发解码失败，见 G1）。
 细节见 `HANDOFF.md`（现状交接）、`NEXT-AGENT.md`（下一轮任务书）与
 `doc/DMABUF-EXPORT-DESIGN.md`（Phase 2 设计与实测）。
 
@@ -71,6 +73,8 @@ vaapi/tva_va_smoke samples/real_av1_4k_60f.ivf 3840 2160 av1
 | `doc/VAAPI-FULL-AND-VKVIDEO-DESIGN.md` | 完整 VA-API 模拟与 Vulkan Video 演进方案 |
 | `doc/DMABUF-EXPORT-DESIGN.md` | Phase 2 dma-buf / DRM PRIME 导出设计与实测结果 |
 | `doc/CODEC-SYNTH-TASK.md` | 参数集合成器的历史任务简报 |
+| `doc/DELIVERABLE-GAP.md` | 可交付成品差距清单（含本轮发现的线程安全偶发失败） |
+| `doc/FRAME-SYNC-DESIGN.md` | P0-B 帧生命周期契约、双 fence 架构、ImageReader 实测陷阱（§8） |
 
 ## 目录
 

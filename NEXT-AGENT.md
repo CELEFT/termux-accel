@@ -68,6 +68,23 @@ daemon 才生效，驱动 `.so` 不用。
 
 ## §2 任务顺序
 
+### P0.0（最高优先，2027-01-02 新发现）驱动线程安全
+
+- **现象**：`ffmpeg` 默认多线程（解码线程 + `hwdownload` filter 线程共用同一 VADisplay）
+  跑 90 帧 `-vf hwdownload,format=nv12` 解码，约 5–17% 的运行随机帧失败：
+  `SyncSurface(N): no frame arrived`（伴随 `frame seq=X has no surface`，同一 seq 被
+  处理两次 → `drain_once` double-peek 同一个下行环槽）或
+  `Failed to read image from surface ... invalid VABufferID`（`vaGetImage` 的 image buffer
+  槽被并发占用）。默认 ByteBuffer 与 reader 模式都复现；`-threads 1` 0/25、`-threads 2`
+  0/20，`-filter_threads 1` 仍 4/25。
+- **根因**：`vaapi/tva_va.c` 没有任何锁（0 处 pthread/mutex）。需加递归互斥锁保护
+  vtable 入口（至少 Begin/Render/EndPicture、SyncSurface、Derive/Get/PutImage、
+  Create/Destroy/Map/UnmapBuffer、Create/DestroyImage、QuerySurfaceStatus、
+  ExportSurfaceHandle）或至少锁 `drain_once`/`pend` 表与 buffer/image id 分配器。
+- **验收**：新增并发回归（两线程同时 submit/sync 或直接重复上面 20 次循环）0 失败；
+  现状与证据见 `doc/DELIVERABLE-GAP.md` G1。
+- 临时规避（写进 `使用文档.md`）：`ffmpeg -threads 1 ...`。
+
 ### P0 —— Phase 2 剩余：Chrome 实播 / fence / 真零拷贝
 
 **已完成（2026-12-31，勿重复实现）**：
@@ -140,9 +157,10 @@ daemon 才生效，驱动 `.so` 不用。
   **三个坑（已写进 FRAME-SYNC-DESIGN §8）**：ImageReader maxImages=4 批量 render 会
   丢帧；`AImageReader_getWindow` 的 window 不能 `ANativeWindow_release`；VP8 是平面
   YV12（pixelStride=1）需交织转 NV12，否则越界 SIGSEGV。
-- **C3（下一步）**：把 reader 帧接到 VA surface / UMM（零拷贝），fence 走
+- **C3（下一步，排在 G1 之后）**：把 reader 帧接到 VA surface / UMM（零拷贝），fence 走
   `AImage_deleteAsync(releaseFenceFd)`；网络/线协议按版本化消息扩展（不改
   hello/handoff ABI）。`vaAcquireBufferHandle` 仍 NOT_IMPLEMENTED。
+  端到端成品差距见 `doc/DELIVERABLE-GAP.md`。
 - ByteBuffer→memfd 环路径继续保留为默认回退（不动）。
 
 **P0.4 `vaAcquireBufferHandle` / `vaReleaseBufferHandle`**

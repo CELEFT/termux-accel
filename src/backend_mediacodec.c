@@ -645,6 +645,12 @@ static int mc_reader_emit_image(struct mc_ctx *c, accel_task_t *t,
     if (seq == 0)
         seq = t->seq ? t->seq : 1;
 
+    if (getenv("TVA_MC_TRACE"))
+        fprintf(stderr, "[mc] reader frame seq=%llu ts=%lld geom_changed=%d\n",
+                (unsigned long long)seq, (long long)tsns,
+                (int)(!c->em_valid || c->em_w != w || c->em_h != h ||
+                      c->em_stride != ys || c->em_slice != slice));
+
     uint8_t *buf = calloc(1, payload);
     if (!buf) {
         AImage_delete(img);

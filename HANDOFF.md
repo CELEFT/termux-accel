@@ -11,11 +11,11 @@
 **解码（5 种编码，H.264/HEVC 已零配置）与编码（H.264）都已在真机跑通并实测；Phase 2 的
 dma-buf / DRM PRIME 导出 MVP 已完成并实测；P0-A 已验收：真实 Chrome 158 在 Vulkan 合成
 路径导入本驱动的线性 NV12 dma-buf 并正确显示（720p/1080p/10 分钟 soak 全 PASS）。
-当前待办（按 `doc/` 外部路线图）：P0-B **第二阶段**（异步 producer/consumer
-fence、RELEASE_PENDING 延迟回收的 wire 侧接线——registry 侧门控已落地）、
-P0-C2 后半（ImageReader 帧接入 daemon/UMM）、`vaAcquireBufferHandle`、
-VPP ARGB 输出（Chrome GL 路径）。fence 仍为 0，MediaCodec 仍是 ByteBuffer
-输出；`ACCEL_CAP_FENCE` 不置位。**
+P0-C2 后半（受控开关 `TVA_MC_OUTPUT=image-reader`）已接入 acceld 解码后端并实测。
+**可交付成品差距见 `doc/DELIVERABLE-GAP.md`**：最高优先是 G1（驱动无锁，ffmpeg 默认
+多线程下偶发随机帧失败，约 5–17%，`-threads 1` 规避），其次是 G3（真零拷贝 C3 +
+fence）、G2（Chrome GL 路径回落软解）、G4（只验证过一台高通设备）。
+fence 仍为 0，MediaCodec 输出尚未把 dma-buf fd 交给驱动；`ACCEL_CAP_FENCE` 不置位。**
 
 ---
 
@@ -154,6 +154,8 @@ LockSurface 一致、fstat size 正确、FD_CLOEXEC 置位、fd target `/dmabuf:
 | **`accel_dmabuf` SCM_RIGHTS 泄漏修复** | **PASS（真机回归）** | 原生侧 | `build-ndk/dmabuf-leak-probe 48` | 修复前 32 次 alloc/close fd 增长 37；修复后预热 8 次后全程持平（growth-after-warm=0）。根因：`AHardwareBuffer_sendHandleToUnixSocket` 本机一次送 **2 个 fd**（cmsg_len=24），旧 `ahb_export_fd` 的 `CMSG_SPACE(sizeof(int))` 只取第 1 个，daemon 每分配一块 dma-buf surface 漏 1 个 fd | 已同步修正 `tools/image_reader_probe.c`、`tools/ahbprobe.c`、`tools/umm_reader_probe.c` 的同类提取 |
 | **UMM 异步 fence（P0-B2）** | **PASS（host）** | host | `make test-umm`（async-fences 组） | acquire fence 按消费者 dup 分发、release fence → RELEASE_PENDING → recycle 回 FREE、回收守卫、无 fd 泄漏 | kernel fence signal/等待语义设备侧未测（探针记录：QC 此路不返回 acquire fence，acquire 内部同步） |
 | 长时间稳定性（>10 min） | PASS（Vulkan 播放 10 min） | 真机 | soak 脚本 | GPU fd 174→173、daemon fd 稳定 | 30 min+ 长测未跑（P2） |
+| **ImageReader 模式验收脚本** | **PASS** | 容器 | `sh scripts/check-vaapi-reader.sh`（daemon 带 `TVA_MC_OUTPUT=image-reader`） | 8/8 PASS（7 路编码帧数 + H.264 像素逐字节） | 像素步骤受 G1 偶发影响，重跑即过；daemon 模式需在原生侧日志确认 |
+| **G1 驱动线程安全（可交付差距，未修）** | **FAIL（偶发 ~5–17%）** | 真机 | 重复 20 次 `ffmpeg -hwaccel_output_format vaapi ... -vf hwdownload` | 默认线程偶发随机帧失败：`SyncSurface: no frame arrived` 或 `Failed to read image ... invalid VABufferID`；`-threads 1`/`-threads 2` 0/45；daemon 仅发 50 唯一 seq 而驱动收到 51 次（double-peek 下行环槽）；`vaapi/tva_va.c` 无任何锁（0 处 pthread/mutex）；默认 ByteBuffer 与 reader 模式均复现 | 临时规避 `ffmpeg -threads 1`；修法方向见 `doc/DELIVERABLE-GAP.md` G1（驱动级递归互斥锁 + 并发回归） |
 
 ---
 
@@ -197,6 +199,10 @@ LockSurface 一致、fstat size 正确、FD_CLOEXEC 置位、fd target `/dmabuf:
 > 错误码）、D4 验收口径“导出 fd 独立 mmap 读回正确画面”（`check-export` 28/0）。
 > 实现见 `src/accel_dmabuf.c`、`vaapi/tva_link.c`、`vaapi/tva_va.c`，
 > 设计与实测见 `doc/DMABUF-EXPORT-DESIGN.md`。
+
+> **2027-01-02 本轮新增**：见 `doc/DELIVERABLE-GAP.md`。最高优先变为 **G1 驱动线程安全**
+> （ffmpeg 默认多线程偶发失败），其次 C3 真零拷贝 + fence、G2 Chrome GL 路径、
+> G4 第二台设备验证。
 
 剩余（按顺序）：
 
