@@ -128,10 +128,22 @@ daemon 才生效，驱动 `.so` 不用。
   **2 个 fd**，旧 `ahb_export_fd`（`src/accel_dmabuf.c`，生产 daemon 路径）只取第 1 个 →
   每块 dma-buf surface 漏 1 fd；已修并加 `tools/dmabuf_leak_probe.c` 回归。
   仍未接 acceld 主后端（`backend_mediacodec.c` 未改）。
-- **C2 后半（下一步）**：把 ImageReader 帧接入 acceld 后端（受控开关，保留
-  ByteBuffer 回退），fence 走 `AImage_deleteAsync(releaseFenceFd)`；网络/线协议按
-  版本化消息扩展（不改 hello/handoff ABI）。
-- ByteBuffer→memfd 环路径继续保留为默认回退。
+- **C2 后半已完成（2027-01-02）**：`src/backend_mediacodec.c` 新增受控开关
+  `TVA_MC_OUTPUT=image-reader`（默认不设 = 原 ByteBuffer 路径完全不变；reader 创建
+  失败自动回退 ByteBuffer 并打日志）。reader 模式下 codec 输出走
+  `AImageReader_newWithUsage(..., CPU_READ_OFTEN|GPU_SAMPLED_IMAGE, 4)` 的 window，
+  format 设 `vendor.qti-vdec-ubwc=0` + `KEY_COLOR_FORMAT=19`，`poll_output` 做严格
+  单进单出（release 一个 output buffer→立即 acquire），几何从 AImage 量（stride=Y
+  rowStride、slice=h、crop=w-1/h-1）并按原 `ACCEL_KIND_FORMAT`+`ACCEL_KIND_VIDEO`
+  协议序列化为 NV12（协议/驱动零改动）。实测：H.264 baseline/B/portrait 90、HEVC
+  2K 30、VP9 90、VP8 90、AV1(PS_FILE) 30 与基线一致；H.264 与软解逐字节一致。
+  **三个坑（已写进 FRAME-SYNC-DESIGN §8）**：ImageReader maxImages=4 批量 render 会
+  丢帧；`AImageReader_getWindow` 的 window 不能 `ANativeWindow_release`；VP8 是平面
+  YV12（pixelStride=1）需交织转 NV12，否则越界 SIGSEGV。
+- **C3（下一步）**：把 reader 帧接到 VA surface / UMM（零拷贝），fence 走
+  `AImage_deleteAsync(releaseFenceFd)`；网络/线协议按版本化消息扩展（不改
+  hello/handoff ABI）。`vaAcquireBufferHandle` 仍 NOT_IMPLEMENTED。
+- ByteBuffer→memfd 环路径继续保留为默认回退（不动）。
 
 **P0.4 `vaAcquireBufferHandle` / `vaReleaseBufferHandle`**
 - VABuffer 的 dma-buf 句柄未实现，继续返回 `UNSUPPORTED_MEMORY_TYPE` / `INVALID_BUFFER`；

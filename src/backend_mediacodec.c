@@ -30,6 +30,10 @@
 
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
+#include <media/NdkImage.h>
+#include <media/NdkImageReader.h>
+#include <android/hardware_buffer.h>
+#include <poll.h>
 
 #include <errno.h>
 #include <stdio.h>
@@ -131,7 +135,25 @@ struct mc_ctx {
     int      eos_queued;
     int      failed;
     char     why[160];
+
+    /* P0-C2 experimental: MediaCodec output through an ImageReader surface
+     * (linear AHardwareBuffer) instead of ByteBuffer output.  Controlled by
+     * TVA_MC_OUTPUT=image-reader; default (unset) is the stable ByteBuffer
+     * path and nothing below is touched. */
+    int      use_reader;
+    AImageReader   *reader;
+    ANativeWindow  *reader_win;
+    uint8_t      *pend_buf;      /* serialised NV12 payload awaiting VIDEO */
+    size_t        pend_len;
+    uint64_t      pend_seq;
+    /* last geometry announced through ACCEL_KIND_FORMAT (reader mode only) */
+    int           em_w, em_h, em_stride, em_slice;
+    int           em_valid;
 };
+
+/* forward declarations for the experimental reader output path */
+static void mc_reader_destroy(struct mc_ctx *c);
+static int  mc_reader_create(struct mc_ctx *c);
 
 /* ------------------------------------------------------- NAL unit helpers */
 /*
@@ -379,6 +401,17 @@ static int mc_configure(struct mc_ctx *c, const struct accel_hello *hello,
                 c->w, c->h, c->declared_w, c->declared_h);
     }
 
+    /* Experimental surface output: recreate the ImageReader at the current
+     * size before the codec is configured against its window.  Failure falls
+     * back to the ByteBuffer path rather than failing the session. */
+    mc_reader_destroy(c);
+    c->em_valid = 0;
+    if (c->use_reader && mc_reader_create(c) < 0) {
+        fprintf(stderr, "[mc] output=image-reader unavailable, "
+                        "falling back to byte-buffer output\n");
+        c->use_reader = 0;
+    }
+
     AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, mc_mime(c->codec_id));
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, c->w);
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, c->h);
@@ -423,6 +456,15 @@ static int mc_configure(struct mc_ctx *c, const struct accel_hello *hello,
     if (!getenv("DMD_NO_PICTURE_ORDER"))
         AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-picture-order.enable", 1);
 
+    /* Surface output on Qualcomm defaults to UBWC, whose AImage plane bytes
+     * are compressed (measured: AHB format 0x7F000789).  These two keys plus
+     * the CPU_READ usage on the reader force the linear NV12 layout
+     * (0x7F000784), which is the premise of the zero-copy path. */
+    if (c->use_reader) {
+        AMediaFormat_setInt32(fmt, "vendor.qti-vdec-ubwc", 0);
+        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, 19);
+    }
+
     c->codec = AMediaCodec_createDecoderByType(mc_mime(c->codec_id));
     if (!c->codec) {
         snprintf(c->why, sizeof(c->why), "no decoder for %s",
@@ -432,7 +474,10 @@ static int mc_configure(struct mc_ctx *c, const struct accel_hello *hello,
         return -1;
     }
 
-    media_status_t st = AMediaCodec_configure(c->codec, fmt, NULL, NULL, 0);
+    media_status_t st = AMediaCodec_configure(c->codec, fmt,
+                                              c->use_reader ? c->reader_win
+                                                            : NULL,
+                                              NULL, 0);
     AMediaFormat_delete(fmt);
     if (st != AMEDIA_OK) {
         /* CRITICAL: once createDecoderByType succeeds, Codec2 has already
@@ -449,6 +494,7 @@ static int mc_configure(struct mc_ctx *c, const struct accel_hello *hello,
         AMediaCodec_stop(c->codec);
         AMediaCodec_delete(c->codec);
         c->codec = NULL;
+        mc_reader_destroy(c);
         snprintf(c->why, sizeof(c->why), "configure failed (%d)", (int)st);
         fprintf(stderr, "[mc] configure FAILED: AMediaCodec_configure=%d\n", (int)st);
         return -1;
@@ -464,6 +510,337 @@ static int mc_configure(struct mc_ctx *c, const struct accel_hello *hello,
         return -1;
     }
     fprintf(stderr, "[mc] configure: started ok\n");
+    return 0;
+}
+
+/* --------------------------------------------------- reader output (P0-C2) */
+static void mc_apply_format(struct mc_ctx *c);
+
+static void mc_reader_destroy(struct mc_ctx *c)
+{
+    free(c->pend_buf);
+    c->pend_buf = NULL;
+    c->pend_len = 0;
+    if (c->reader) {
+        AImageReader_delete(c->reader);
+        c->reader = NULL;
+    }
+    /* The window from AImageReader_getWindow() is owned by the reader:
+     * the NDK contract explicitly forbids ANativeWindow_release() on it
+     * (measured: doing so double-releases the RefBase and SIGSEGVs the
+     * daemon in mc_context_destroy). */
+    c->reader_win = NULL;
+}
+
+static int mc_reader_create(struct mc_ctx *c)
+{
+    media_status_t ms = AImageReader_newWithUsage(
+        c->w, c->h, AIMAGE_FORMAT_YUV_420_888,
+        AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+        4, &c->reader);
+    if (ms != AMEDIA_OK || !c->reader) {
+        fprintf(stderr, "[mc] image-reader create failed: %d\n", (int)ms);
+        c->reader = NULL;
+        return -1;
+    }
+    ms = AImageReader_getWindow(c->reader, &c->reader_win);
+    if (ms != AMEDIA_OK || !c->reader_win) {
+        fprintf(stderr, "[mc] image-reader getWindow failed: %d\n", (int)ms);
+        mc_reader_destroy(c);
+        return -1;
+    }
+    return 0;
+}
+
+/* Serialise one acquired AImage into the downlink slot as NV12.
+ * On a geometry change this emits ACCEL_KIND_FORMAT and stashes the frame in
+ * c->pend_buf; the next poll_output call then emits the matching VIDEO. */
+static int mc_reader_emit_image(struct mc_ctx *c, accel_task_t *t,
+                                AImage *img, int *produced)
+{
+    AHardwareBuffer *ab = NULL;
+    if (AImage_getHardwareBuffer(img, &ab) != AMEDIA_OK || !ab) {
+        AImage_delete(img);
+        return 0;
+    }
+    AHardwareBuffer_Desc dd;
+    memset(&dd, 0, sizeof dd);
+    AHardwareBuffer_describe(ab, &dd);
+
+    int w = 0, h = 0;
+    AImage_getWidth(img, &w);
+    AImage_getHeight(img, &h);
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) {
+        AImage_delete(img);
+        return 0;
+    }
+
+    int ys = 0, us = 0, ps = 0;
+    if (AImage_getPlaneRowStride(img, 0, &ys) != AMEDIA_OK ||
+        AImage_getPlaneRowStride(img, 1, &us) != AMEDIA_OK ||
+        AImage_getPlanePixelStride(img, 1, &ps) != AMEDIA_OK ||
+        ys <= 0 || us <= 0 || ys < w) {
+        snprintf(c->why, sizeof(c->why), "image plane strides unavailable");
+        fprintf(stderr, "[mc] reader: %s\n", c->why);
+        AImage_delete(img);
+        c->failed = 1;
+        return -1;
+    }
+    uint8_t *yp = NULL, *up = NULL, *vp = NULL;
+    int ylen = 0, ulen = 0, vlen = 0, vs = 0;
+    if (AImage_getPlaneData(img, 0, &yp, &ylen) != AMEDIA_OK || !yp ||
+        AImage_getPlaneData(img, 1, &up, &ulen) != AMEDIA_OK || !up) {
+        snprintf(c->why, sizeof(c->why), "image plane data unavailable");
+        fprintf(stderr, "[mc] reader: %s\n", c->why);
+        AImage_delete(img);
+        c->failed = 1;
+        return -1;
+    }
+
+    /* Two chroma layouts are seen from MediaCodec surface output on this
+     * device:
+     *   pixelStride 2 -> NV12 semi-planar (H.264, HEVC, VP9): plane 1 holds
+     *                    interleaved U/V at the luma row stride.
+     *   pixelStride 1 -> planar 4:2:0 (VP8 was measured as AHB format
+     *                    0x32315659 = 'YV12'): plane 1 = U, plane 2 = V,
+     *                    half-width row strides.  Reading the planar case as
+     *                    NV12 over-reads the allocation and SIGSEGVs.
+     * The wire format stays NV12 either way; planar gets interleaved. */
+    int planar = (ps == 1);
+    if (planar) {
+        if (AImage_getPlaneRowStride(img, 2, &vs) != AMEDIA_OK ||
+            AImage_getPlaneData(img, 2, &vp, &vlen) != AMEDIA_OK || !vp ||
+            vs <= 0) {
+            snprintf(c->why, sizeof(c->why),
+                     "planar chroma plane 2 unavailable (us=%d)", us);
+            fprintf(stderr, "[mc] reader: %s\n", c->why);
+            AImage_delete(img);
+            c->failed = 1;
+            return -1;
+        }
+    }
+
+    /* Canonical output geometry: slice_height = visible height, UV starts at
+     * stride*slice_height, exactly what the driver computes.  (The decoder's
+     * own slice may be taller - 736 for 720p - but its Y/UV bases are already
+     * accounted for by copying rows by their own strides.) */
+    int slice = h;
+    size_t stride = (size_t)ys;
+    size_t ybytes = stride * (size_t)slice;
+    size_t uvbytes = stride * (size_t)(h / 2);
+    size_t payload = ybytes + uvbytes;
+
+    if (getenv("TVA_MC_TRACE"))
+        fprintf(stderr, "[mc] reader img %dx%d stride=%d/%d slice=%d "
+                        "ps=%d planar=%d ylen=%d ulen=%d/%d vs=%d ahb %ux%u "
+                        "stride=%u fmt=0x%x\n",
+                w, h, ys, us, slice, ps, planar, ylen, ulen, vlen, vs,
+                dd.width, dd.height, dd.stride, (unsigned)dd.format);
+
+    uint64_t seq = 0;
+    int64_t tsns = 0;
+    if (AImage_getTimestamp(img, &tsns) == AMEDIA_OK && tsns > 0)
+        seq = (uint64_t)(tsns / 1000000);   /* PTS was seq*1000 us -> ns */
+    if (seq == 0)
+        seq = t->seq ? t->seq : 1;
+
+    uint8_t *buf = calloc(1, payload);
+    if (!buf) {
+        AImage_delete(img);
+        c->failed = 1;
+        return -1;
+    }
+    /* AImage reports plane lengths as the VISIBLE extent: Y is stride*h and
+     * the semi-planar UV length stops one byte short of the last chroma row.
+     * Both are inside the allocation (the last visible pixel exists), so the
+     * rows are copied by their own strides rather than truncated at the
+     * reported length.  Padding columns stay zero. */
+    (void)ylen;
+    for (int row = 0; row < h; row++)
+        memcpy(buf + (size_t)row * stride, yp + (size_t)row * ys, (size_t)w);
+    if (!planar) {
+        for (int row = 0; row < h / 2; row++)
+            memcpy(buf + ybytes + (size_t)row * stride,
+                   up + (size_t)row * us, (size_t)w);
+    } else {
+        size_t cw = (size_t)(w + 1) / 2;
+        for (int row = 0; row < h / 2; row++) {
+            const uint8_t *ur = up + (size_t)row * us;
+            const uint8_t *vr = vp + (size_t)row * vs;
+            uint8_t *dst = buf + ybytes + (size_t)row * stride;
+            for (size_t col = 0; col < cw; col++) {
+                dst[col * 2]     = ur[col];
+                dst[col * 2 + 1] = vr[col];
+            }
+        }
+    }
+    (void)ulen; (void)vlen;
+    AImage_delete(img);
+
+    int geom_changed = !c->em_valid || c->em_w != w || c->em_h != h ||
+                       c->em_stride != ys || c->em_slice != slice;
+    c->w = w;
+    c->h = h;
+    c->stride = ys;
+    c->slice_height = slice;
+    c->crop_l = 0;
+    c->crop_t = 0;
+    c->crop_r = w - 1;
+    c->crop_b = h - 1;
+    c->layout = ACCEL_LAYOUT_NV12;
+    c->color_format = (int)dd.format;
+
+    if (geom_changed) {
+        size_t flen = sizeof(struct accel_frame_hdr) + sizeof(struct accel_video_fmt);
+        if (flen <= t->out_cap) {
+            struct accel_frame_hdr hh;
+            struct accel_video_fmt f;
+            memset(&hh, 0, sizeof hh);
+            memset(&f, 0, sizeof f);
+            hh.magic = ACCEL_FRAME_MAGIC;
+            hh.kind = ACCEL_KIND_FORMAT;
+            hh.seq = t->seq ? t->seq : 1;
+            hh.len = flen;
+            f.width = (uint32_t)w;
+            f.height = (uint32_t)h;
+            f.buf_w = (uint32_t)(ys > w ? ys : w);
+            f.buf_h = (uint32_t)(slice > h ? slice : h);
+            f.stride = (uint32_t)ys;
+            f.slice_height = (uint32_t)slice;
+            f.crop_r = w - 1;
+            f.crop_b = h - 1;
+            f.color_format = (uint32_t)dd.format;
+            f.layout = ACCEL_LAYOUT_NV12;
+            memcpy(t->out, &hh, sizeof hh);
+            memcpy((uint8_t *)t->out + sizeof hh, &f, sizeof f);
+            t->out_len = flen;
+            t->flags |= ACCEL_TF_PRODUCED;
+            c->em_w = w; c->em_h = h; c->em_stride = ys; c->em_slice = slice;
+            c->em_valid = 1;
+            c->pend_buf = buf;
+            c->pend_len = payload;
+            c->pend_seq = seq;
+            *produced = 1;
+            return 0;
+        }
+    }
+
+    {
+        size_t total = sizeof(struct accel_frame_hdr) + payload;
+        if (total <= t->out_cap) {
+            struct accel_frame_hdr hh;
+            memset(&hh, 0, sizeof hh);
+            hh.magic = ACCEL_FRAME_MAGIC;
+            hh.kind = ACCEL_KIND_VIDEO;
+            hh.seq = seq;
+            hh.len = total;
+            memcpy(t->out, &hh, sizeof hh);
+            memcpy((uint8_t *)t->out + sizeof hh, buf, payload);
+            t->out_len = total;
+            t->flags |= ACCEL_TF_PRODUCED;
+            *produced = 1;
+        } else {
+            snprintf(c->why, sizeof(c->why),
+                     "reader frame %zu + hdr exceeds slot %zu",
+                     payload, t->out_cap);
+            fprintf(stderr, "[mc] reader: %s\n", c->why);
+            c->failed = 1;
+        }
+    }
+    free(buf);
+    return c->failed ? -1 : 0;
+}
+
+/* Reader output poll.
+ *
+ * Flow control is strictly one-in-one-out: at most ONE codec output buffer
+ * is released (render=true) per call, and the image is acquired right after.
+ * Releasing several in one go overflows the ImageReader's maxImages (4) and
+ * the reader silently DROPS the excess - measured as missing seqs 1,2,6,7,11
+ * before this limit existed.  An image already waiting from a previous call
+ * is picked up first. */
+static int mc_poll_output_reader(struct mc_ctx *c, accel_task_t *t)
+{
+    if (c->pend_buf) {
+        size_t total = sizeof(struct accel_frame_hdr) + c->pend_len;
+        if (total <= t->out_cap) {
+            struct accel_frame_hdr h;
+            memset(&h, 0, sizeof h);
+            h.magic = ACCEL_FRAME_MAGIC;
+            h.kind = ACCEL_KIND_VIDEO;
+            h.seq = c->pend_seq ? c->pend_seq : 1;
+            h.len = total;
+            memcpy(t->out, &h, sizeof h);
+            memcpy((uint8_t *)t->out + sizeof h, c->pend_buf, c->pend_len);
+            t->out_len = total;
+            t->flags |= ACCEL_TF_PRODUCED;
+        } else {
+            snprintf(c->why, sizeof(c->why),
+                     "reader frame %zu + hdr exceeds slot %zu",
+                     c->pend_len, t->out_cap);
+            fprintf(stderr, "[mc] reader: %s\n", c->why);
+            c->failed = 1;
+        }
+        free(c->pend_buf);
+        c->pend_buf = NULL;
+        c->pend_len = 0;
+        return c->failed ? -1 : 0;
+    }
+
+    /* 1) pick up an image that is already waiting */
+    AImage *img = NULL;
+    int afence = -1;
+    media_status_t ms = AImageReader_acquireNextImageAsync(c->reader, &img,
+                                                           &afence);
+    if (ms == AMEDIA_OK && img) {
+        int produced = 0;
+        if (afence >= 0) {
+            struct pollfd pf = { afence, POLLIN, 0 };
+            (void)poll(&pf, 1, 2000);
+            close(afence);
+        }
+        return mc_reader_emit_image(c, t, img, &produced);
+    }
+
+    /* 2) nothing waiting: render exactly one codec output buffer */
+    for (int n = 0; n < 4; n++) {
+        AMediaCodecBufferInfo info;
+        ssize_t oi = AMediaCodec_dequeueOutputBuffer(c->codec, &info, 0);
+        if (oi == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+            mc_apply_format(c);
+            c->fmt_dirty = 0;           /* geometry is measured from the image */
+            continue;
+        }
+        if (oi == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED)
+            continue;
+        if (oi == AMEDIACODEC_INFO_TRY_AGAIN_LATER)
+            return 0;
+        if (oi < 0) {
+            snprintf(c->why, sizeof(c->why),
+                     "dequeueOutputBuffer(reader) error %zd", oi);
+            fprintf(stderr, "[mc] reader: %s\n", c->why);
+            c->failed = 1;
+            return -1;
+        }
+        if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM)
+            c->eos_queued = 1;
+        AMediaCodec_releaseOutputBuffer(c->codec, (size_t)oi, 1);
+
+        img = NULL;
+        afence = -1;
+        ms = AImageReader_acquireNextImageAsync(c->reader, &img, &afence);
+        if (ms == AMEDIA_OK && img) {
+            int produced = 0;
+            if (afence >= 0) {
+                struct pollfd pf = { afence, POLLIN, 0 };
+                (void)poll(&pf, 1, 2000);
+                close(afence);
+            }
+            return mc_reader_emit_image(c, t, img, &produced);
+        }
+        return 0;                /* image not ready yet: next call retries */
+    }
     return 0;
 }
 
@@ -525,6 +902,16 @@ static int mc_context_create(void **ctx_out, const struct accel_hello *hello)
     c->layout = -1;
     c->color_format = -1;
     c->declared_codec = -1;
+
+    {
+        const char *om = getenv("TVA_MC_OUTPUT");
+        if (om && (!strcmp(om, "image-reader") || !strcmp(om, "reader") ||
+                   !strcmp(om, "surface"))) {
+            c->use_reader = 1;
+            fprintf(stderr, "[mc] output=image-reader (experimental surface "
+                            "output; byte-buffer fallback kept on error)\n");
+        }
+    }
 
     if (mc_configure(c, hello, "context_create") < 0) {
         fprintf(stderr, "[mc] context creation FAILED (configure)\n");
@@ -829,6 +1216,8 @@ static int mc_poll_output(void *ctx, accel_task_t *t)
     struct mc_ctx *c = ctx;
     if (c->failed)
         return -1;
+    if (c->use_reader)
+        return mc_poll_output_reader(c, t);
 
     AMediaCodecBufferInfo info;
     ssize_t oi = AMediaCodec_dequeueOutputBuffer(c->codec, &info,
@@ -966,6 +1355,7 @@ static void mc_context_destroy(void *ctx)
         AMediaCodec_stop(c->codec);
         AMediaCodec_delete(c->codec);
     }
+    mc_reader_destroy(c);
     free(c->conv);
     free(c);
 }

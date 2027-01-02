@@ -143,3 +143,36 @@ fd 数回落基线、`live_objects==0`、无 double-close、无 use-after-free�
 | fence fd 无效 / 等待超时 | ❌ 待 P0-C1 有真实 fence 后补 |
 | in-flight 时销毁资源 | ✅ UMM disconnect-during-in-flight（本轮） |
 | fd 数量不增长 | ✅ fd-hygiene 断言（本轮，基线对比） |
+
+
+## 8. ImageReader 输出模式（P0-C2 后半）实测记录
+
+受控开关 `TVA_MC_OUTPUT=image-reader` 让 `backend_mediacodec.c` 的 codec 输出
+走 ImageReader window 而不是 ByteBuffer。默认（未设 env）路径完全不变，reader
+创建/configure 失败会回退 ByteBuffer。以下是真机（SM8635）踩到的坑，后续接
+C3（VA surface / UMM 零拷贝）时同样适用：
+
+1. **必须保持线性输出**：`vendor.qti-vdec-ubwc=0` +
+   `KEY_COLOR_FORMAT=19` + `AImageReader_newWithUsage(CPU_READ_OFTEN|GPU_SAMPLED_IMAGE)`。
+   缺任一项得到 UBWC（AHB 格式 0x7F000789），`AImage_getPlaneData` 是压缩字节。
+2. **ImageReader 的 maxImages 很小（本机 4）**：一次 `poll_output` 里把
+   dequeue 到的多个 output buffer 连续 `releaseOutputBuffer(oi, /*render=*/1)`
+   会超过队列容量，ImageReader **静默丢帧**（观测到缺 seq 1,2,6,7,11，随后
+   vaSyncSurface 超时）。正确做法是严格单进单出：一次 release 一个、立刻
+   `AImageReader_acquireNextImageAsync` 取走。
+3. **`AImageReader_getWindow()` 返回的 ANativeWindow 归 reader 所有**，NDK 文档
+   明确禁止 `ANativeWindow_release()`；对它调用会 double-release RefBase，
+   daemon 在 `mc_context_destroy` 里 SIGSEGV（实测 `RefBase::decStrong` 栈）。
+   只调 `AImageReader_delete()`。
+4. **色度布局不固定**：H.264/HEVC/VP9 给 NV12 半平面（pixelStride=2，AHB 格式
+   0x7fa30c04），VP8 给平面 YV12（`0x32315659`，pixelStride=1，plane1=U、
+   plane2=V，半宽 rowStride）。按 NV12 读平面数据会越界 SIGSEGV。驱动侧
+   统一用 NV12，平面格式需按行交织后再写。
+5. **AImage 报告的平面长度是可见范围**：Y 是 `stride*h`（不含 slice 填充行），
+   NV12 UV 是 `stride*(h/2-1)+w`（比最后一整行少 1 字节）。真实分配更大
+   （`uv_off = stride*slice_height`，720p 实测 942080 = 1280*736；slice=736
+   是高度按 32 对齐），按行 stride 拷贝整行即可，不要用报告长度截断。
+6. 序列化 geometry 统一取 `slice_height = h`（可见高度）、`crop = w-1/h-1`，
+   驱动 `surf_store_frame` 用 `uv_off = stride*slice_height` 取 UV，无需改协议。
+7. `AImage_getTimestamp` 出参是 ns；后端 queueInputBuffer 的 PTS 是
+   `seq*1000 us`，所以 `seq = ts_ns / 1_000_000`（实测 seq 与提交配对一致）。
