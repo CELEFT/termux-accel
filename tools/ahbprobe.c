@@ -74,20 +74,29 @@ int main(void)
     if (rc == 0) {
         char buf[1];
         struct iovec io = { buf, sizeof buf };
-        char cbuf[CMSG_SPACE(sizeof(int))];
+        char cbuf[CMSG_SPACE(sizeof(int) * 8)];
         struct msghdr msg;
         memset(&msg, 0, sizeof msg);
         msg.msg_iov = &io;
         msg.msg_iovlen = 1;
         msg.msg_control = cbuf;
         msg.msg_controllen = sizeof cbuf;
-        ssize_t n = recvmsg(sv[1], &msg, 0);
+        ssize_t n = recvmsg(sv[1], &msg, MSG_CMSG_CLOEXEC);
         int fd = -1;
         if (n > 0) {
-            struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-            if (c && c->cmsg_level == SOL_SOCKET &&
-                c->cmsg_type == SCM_RIGHTS)
-                memcpy(&fd, CMSG_DATA(c), sizeof fd);
+            /* drain every fd in the control message; keep the first, close
+             * the rest (this device delivers two fds per handle) */
+            for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c;
+                 c = CMSG_NXTHDR(&msg, c)) {
+                if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS)
+                    continue;
+                size_t n_in = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                for (size_t k = 0; k < n_in; k++) {
+                    int tf;
+                    memcpy(&tf, CMSG_DATA(c) + k * sizeof(int), sizeof tf);
+                    if (fd < 0) fd = tf; else close(tf);
+                }
+            }
         }
         printf("recvmsg: n=%zd fd=%d\n", n, fd);
         if (fd >= 0) {

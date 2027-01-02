@@ -135,9 +135,17 @@ echo "checking the binaries really are Android, not host builds"
 # Standalone probe, wires into nothing (see tools/image_reader_probe.c).
 $CC -O2 -Wall -Wextra -o "$OUT/image-reader-probe" \
     "$REPO/tools/image_reader_probe.c" -lmediandk -landroid
+# P0-C2 bridge prototype: ImageReader frame -> UMM registry (lifecycle).
+$CC -O2 -Wall -Wextra -I"$REPO/include" -o "$OUT/umm-reader-probe" \
+    "$REPO/tools/umm_reader_probe.c" "$REPO/src/accel_umm.c" \
+    -lmediandk -landroid
+# regression probe for the daemon's AHB -> dma-buf export (fd leak)
+$CC -O2 -Wall -Wextra -I"$REPO/include" -I"$REPO/src" -DHAVE_AHB \
+    -o "$OUT/dmabuf-leak-probe" "$REPO/tools/dmabuf_leak_probe.c" \
+    "$REPO/src/accel_dmabuf.c" -landroid
 
 fail=0
-for b in acceld accel-probe accel-client image-reader-probe; do
+for b in acceld accel-probe accel-client image-reader-probe umm-reader-probe dmabuf-leak-probe; do
     f="$OUT/$b"
     if [ ! -x "$f" ]; then
         echo "  MISSING $b" >&2
@@ -158,12 +166,17 @@ for b in acceld accel-probe accel-client image-reader-probe; do
         fail=1
         continue
     fi
-    if ! grep -aqo 'libmediandk.so' "$f"; then
-        echo "  $b: Android, but does not link libmediandk - the MediaCodec" >&2
-        echo "       backend is not actually in this binary." >&2
-        fail=1
-        continue
-    fi
+    case "$b" in
+        dmabuf-leak-probe) ;;   # pure AHardwareBuffer probe: no mediandk
+        *)
+            if ! grep -aqo 'libmediandk.so' "$f"; then
+                echo "  $b: Android, but does not link libmediandk - the MediaCodec" >&2
+                echo "       backend is not actually in this binary." >&2
+                fail=1
+                continue
+            fi
+            ;;
+    esac
 
     size=$(stat -c %s "$f" 2>/dev/null || echo '?')
     printf '  %-14s OK  Android PIE aarch64, %s bytes\n' "$b" "$size"

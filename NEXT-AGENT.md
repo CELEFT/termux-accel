@@ -110,7 +110,7 @@ daemon 才生效，驱动 `.so` 不用。
 - 目前 `fence=0`，只保证 `vaSyncSurface` 返回后 CPU 已将像素写入 dma-buf 后备。
 - 真零拷贝或 GPU 直接消费前必须补 sync_file/显式同步，避免读到半帧。
 
-**P0.3 真零拷贝（C1 原型已完成，C2/C3 待做）**
+**P0.3 真零拷贝（C1/C2 桥接原型已完成，C3 待做）**
 - **C1 已完成（2026-12-31）**：`tools/image_reader_probe.c`（`build-ndk.sh` 产出
   `build-ndk/image-reader-probe`）在原生侧验证 MediaCodec → ImageReader →
   AHardwareBuffer → dma-buf fd 全链路：320 帧、22 个独立输出 AHB、Y 平面与软解逐字节
@@ -120,9 +120,17 @@ daemon 才生效，驱动 `.so` 不用。
   `AImageReader_newWithUsage(CPU_READ_OFTEN|GPU_SAMPLED_IMAGE)` 才能得到线性输出
   （0x7F000784）。真零拷贝桥接必须沿用这三个开关，否则下游（VA surface/Chrome 线性导入）
   无法消费 UBWC。
-- **C2（下一步）**：把 ImageReader 输出的 AHB/dma-buf fd 接入 UMM/UBO registry
-  （所有权/generation/回收，见 `doc/FRAME-SYNC-DESIGN.md`），fence 走
-  `AImage_deleteAsync(releaseFenceFd)`。
+- **C2 桥接原型已完成（2027-01-02）**：`tools/umm_reader_probe.c`
+  （`build-ndk/umm-reader-probe <h264> 320`）把每一帧真实 AHB→dma-buf fd 走完
+  UMM 生命周期：register→publish→import→release→（release fence 替身发送）
+  RELEASE_PENDING→recycle；320 帧全通、publish 前 import 被 -EAGAIN 拒、无 fd 泄漏
+  （49→17）。顺带修出真 bug：本机 `AHardwareBuffer_sendHandleToUnixSocket` 一次送
+  **2 个 fd**，旧 `ahb_export_fd`（`src/accel_dmabuf.c`，生产 daemon 路径）只取第 1 个 →
+  每块 dma-buf surface 漏 1 fd；已修并加 `tools/dmabuf_leak_probe.c` 回归。
+  仍未接 acceld 主后端（`backend_mediacodec.c` 未改）。
+- **C2 后半（下一步）**：把 ImageReader 帧接入 acceld 后端（受控开关，保留
+  ByteBuffer 回退），fence 走 `AImage_deleteAsync(releaseFenceFd)`；网络/线协议按
+  版本化消息扩展（不改 hello/handoff ABI）。
 - ByteBuffer→memfd 环路径继续保留为默认回退。
 
 **P0.4 `vaAcquireBufferHandle` / `vaReleaseBufferHandle`**

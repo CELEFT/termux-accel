@@ -363,17 +363,27 @@ int main(int argc, char **argv)
                         AHardwareBuffer_sendHandleToUnixSocket(b, sv[0]) == 0) {
                         char c1;
                         struct iovec io = { &c1, 1 };
-                        char cb[CMSG_SPACE(sizeof(int))];
+                        char cb[CMSG_SPACE(sizeof(int) * 8)];
                         struct msghdr m; memset(&m, 0, sizeof m);
                         m.msg_iov = &io; m.msg_iovlen = 1;
                         m.msg_control = cb; m.msg_controllen = sizeof cb;
-                        ssize_t r = recvmsg(sv[1], &m, 0);
+                        ssize_t r = recvmsg(sv[1], &m, MSG_CMSG_CLOEXEC);
                         int fd = -1;
                         if (r > 0) {
-                            struct cmsghdr *c = CMSG_FIRSTHDR(&m);
-                            if (c && c->cmsg_level == SOL_SOCKET &&
-                                c->cmsg_type == SCM_RIGHTS)
-                                memcpy(&fd, CMSG_DATA(c), sizeof fd);
+                            for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c;
+                                 c = CMSG_NXTHDR(&m, c)) {
+                                if (c->cmsg_level != SOL_SOCKET ||
+                                    c->cmsg_type != SCM_RIGHTS)
+                                    continue;
+                                size_t n_in = (c->cmsg_len - CMSG_LEN(0)) /
+                                              sizeof(int);
+                                for (size_t k = 0; k < n_in; k++) {
+                                    int tf;
+                                    memcpy(&tf, CMSG_DATA(c) +
+                                           k * sizeof(int), sizeof tf);
+                                    if (fd < 0) fd = tf; else close(tf);
+                                }
+                            }
                         }
                         if (fd >= 0) {
                             struct stat sb;

@@ -98,6 +98,13 @@ registry 保留原件），release fence 逐个暂存（`accel_umm_release_fence
 | ring memfd / eventfd | daemon | 双方 mmap/持有 | 握手 | 断连时 daemon 回收 |
 | fence fd（阶段 2） | 生产者/消费者内核对象 | 接收方 | `SCM_RIGHTS` | 读完/合并后接收方 close |
 
+**SCM_RIGHTS 多 fd 陷阱（实测）**：`AHardwareBuffer_sendHandleToUnixSocket()` 在本机
+一次送出 **2 个 dma-buf fd**（`cmsg_len=24 = CMSG_LEN(0)+2*sizeof(int)`），不是 1 个。
+接收方必须用足够大的 `msg_control`、遍历 `CMSG_FIRSTHDR/NXTHDR`（或按
+`cmsg_len-CMSG_LEN(0)` 取全部 fd），取所需的一个、**关闭其余**，否则每帧/每块 buffer
+漏 fd。`src/accel_dmabuf.c` 的旧实现只 `CMSG_SPACE(sizeof(int))` 取第 1 个 fd，daemon
+每分配一块 surface 漏 1 个 fd（已修，`tools/dmabuf_leak_probe.c` 回归）。
+
 验收（已由 `tests/accel_umm_test.c` lifecycle 组覆盖）：任何 churn/断连序列后
 fd 数回落基线、`live_objects==0`、无 double-close、无 use-after-free。
 

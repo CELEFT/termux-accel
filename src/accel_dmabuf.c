@@ -22,6 +22,7 @@
 
 #include <errno.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -67,20 +68,42 @@ int accel_dmabuf_send_resp(int sock, const struct tva_ctl_alloc_resp *resp,
 #include <fcntl.h>
 #include <sys/stat.h>
 
+/* Collect every fd delivered in the SCM_RIGHTS message, keep the first
+ * dma-buf one and close the rest.
+ *
+ * AHardwareBuffer_sendHandleToUnixSocket() is NOT guaranteed to deliver one
+ * fd: measured on this device it delivers TWO (cmsg_len 24 = CMSG_LEN(0) +
+ * 2*sizeof(int)), both dma-bufs.  The old code copied only the first out of a
+ * CMSG_SPACE(sizeof(int)) buffer, so every allocated surface leaked the
+ * second fd in the daemon (measured: 32 allocations -> +37 fds in
+ * tools/dmabuf_leak_probe.c).  A short CMSG_SPACE would also have truncated
+ * the message silently. */
+#define AHB_MAX_FDS 8
+static int fd_is_dmabuf(int fd)
+{
+    char lk[64], tg[256];
+    snprintf(lk, sizeof lk, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(lk, tg, sizeof tg - 1);
+    if (n <= 0) return 0;
+    tg[n] = '\0';
+    return strstr(tg, "dmabuf") != NULL;
+}
+
 static int ahb_export_fd(AHardwareBuffer *b)
 {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
         return -errno;
     /* CLOEXEC on the socketpair is nice but not essential; the fd we hand to
-     * the driver is a separate dup received below. */
-    int fd = -1;
+     * the driver is a separate fd received below. */
+    int fds[AHB_MAX_FDS];
+    int nfds = 0;
     if (AHardwareBuffer_sendHandleToUnixSocket(b, sv[0]) == 0) {
         char buf[1];
         struct iovec io;
         io.iov_base = buf;
         io.iov_len = sizeof(buf);
-        char cbuf[CMSG_SPACE(sizeof(int))];
+        char cbuf[CMSG_SPACE(sizeof(int) * AHB_MAX_FDS)];
         struct msghdr msg;
         memset(&msg, 0, sizeof(msg));
         msg.msg_iov = &io;
@@ -91,18 +114,32 @@ static int ahb_export_fd(AHardwareBuffer *b)
         do {
             n = recvmsg(sv[1], &msg, MSG_CMSG_CLOEXEC);
         } while (n < 0 && errno == EINTR);
-        if (n > 0) {
-            struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-            if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
-                c->cmsg_len >= CMSG_LEN(sizeof(int)))
-                memcpy(&fd, CMSG_DATA(c), sizeof(fd));
+        if (n > 0 && !(msg.msg_flags & MSG_CTRUNC)) {
+            for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c;
+                 c = CMSG_NXTHDR(&msg, c)) {
+                if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS)
+                    continue;
+                if (c->cmsg_len < CMSG_LEN(0))
+                    continue;
+                size_t n_in = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                for (size_t k = 0; k < n_in && nfds < AHB_MAX_FDS; k++)
+                    memcpy(&fds[nfds++], CMSG_DATA(c) + k * sizeof(int),
+                           sizeof(int));
+            }
         }
-    } else {
-        fd = -EIO;
     }
     close(sv[0]);
     close(sv[1]);
-    return fd;
+
+    /* keep one real dma-buf fd, close every other received fd */
+    int keep = -1;
+    for (int i = 0; i < nfds; i++) {
+        if (keep < 0 && fd_is_dmabuf(fds[i]))
+            keep = fds[i];
+        else
+            close(fds[i]);
+    }
+    return keep;
 }
 
 int accel_dmabuf_available(void)
